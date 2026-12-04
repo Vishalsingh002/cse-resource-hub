@@ -102,7 +102,7 @@ except Exception as _fb_err:
 
 
 def verify_firebase_id_token(id_token):
-    """Verifies a Firebase ID token using firebase-admin SDK or Google's tokeninfo endpoint."""
+    """Verifies a Firebase ID token via firebase-admin, google-auth certs, or Identity Toolkit."""
     if not id_token:
         return None
 
@@ -113,11 +113,64 @@ def verify_firebase_id_token(id_token):
         if firebase_admin._apps:
             decoded = fb_auth.verify_id_token(id_token)
             if decoded and decoded.get("email"):
+                if decoded.get("email_verified") is False:
+                    return None
                 return decoded.get("email").strip().lower()
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[firebase-verify] Method 1 failed: {type(exc).__name__}")
 
-    # Method 2: Google OAuth2 tokeninfo endpoint (pure HTTPS via urllib, zero extra credential files needed)
+    # Method 2: Cryptographic Firebase ID token verification via google-auth public certs (no API key needed)
+    try:
+        from google.oauth2 import id_token as google_id_token
+        from google.auth.transport import requests as google_requests
+        decoded = google_id_token.verify_firebase_token(
+            id_token,
+            google_requests.Request(),
+            audience=FIREBASE_PROJECT_ID or None,
+        )
+        if decoded and decoded.get("email"):
+            if decoded.get("email_verified") in (False, "false", "False"):
+                return None
+            return decoded.get("email").strip().lower()
+    except Exception as exc:
+        print(f"[firebase-verify] Method 2 failed: {type(exc).__name__}")
+
+    # Method 3: Google Identity Toolkit accounts:lookup (includes Referer for HTTP-referrer-restricted keys)
+    if FIREBASE_API_KEY:
+        try:
+            import json
+            import urllib.request
+            from flask import has_request_context, request as flask_request
+            lookup_url = f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={FIREBASE_API_KEY}"
+            post_body = json.dumps({"idToken": id_token}).encode("utf-8")
+            req_headers = {"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
+            referer = ""
+            if has_request_context():
+                referer = (
+                    flask_request.headers.get("Origin")
+                    or flask_request.headers.get("Referer")
+                    or flask_request.url_root
+                    or ""
+                ).strip()
+            if not referer and FIREBASE_AUTH_DOMAIN:
+                referer = f"https://{FIREBASE_AUTH_DOMAIN}/"
+            if referer:
+                if referer.startswith("http") and "/" not in referer.split("://", 1)[1]:
+                    referer = f"{referer}/"
+                req_headers["Referer"] = referer
+            req = urllib.request.Request(lookup_url, data=post_body, headers=req_headers)
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    users = data.get("users", [])
+                    if users and users[0].get("email"):
+                        if users[0].get("emailVerified") is False:
+                            return None
+                        return users[0]["email"].strip().lower()
+        except Exception as exc:
+            print(f"[firebase-verify] Method 3 failed: {type(exc).__name__}")
+
+    # Method 4: Google OAuth2 tokeninfo fallback
     try:
         import json
         import urllib.request
@@ -134,31 +187,8 @@ def verify_firebase_id_token(id_token):
                     return None
                 if email:
                     return email.strip().lower()
-    except Exception:
-        pass
-
-    # Method 3: Google Identity Toolkit accounts:lookup if FIREBASE_API_KEY is available
-    if FIREBASE_API_KEY:
-        try:
-            import json
-            import urllib.request
-            lookup_url = f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={FIREBASE_API_KEY}"
-            post_body = json.dumps({"idToken": id_token}).encode("utf-8")
-            req = urllib.request.Request(
-                lookup_url,
-                data=post_body,
-                headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0"}
-            )
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                if resp.status == 200:
-                    data = json.loads(resp.read().decode("utf-8"))
-                    users = data.get("users", [])
-                    if users and users[0].get("email"):
-                        if users[0].get("emailVerified") is False:
-                            return None
-                        return users[0]["email"].strip().lower()
-        except Exception:
-            pass
+    except Exception as exc:
+        print(f"[firebase-verify] Method 4 failed: {type(exc).__name__}")
 
     return None
 

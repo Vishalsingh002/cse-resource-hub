@@ -70,15 +70,21 @@ if CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY:
         secure=True,
     )
 
+def _clean_env(name, default=""):
+    return os.environ.get(name, default).strip().strip("'\"").strip()
+
+
 # Firebase credentials (loaded strictly from environment variables / .env)
-FIREBASE_API_KEY = os.environ.get("FIREBASE_API_KEY", "").strip()
-FIREBASE_AUTH_DOMAIN = os.environ.get("FIREBASE_AUTH_DOMAIN", "").strip()
-FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
-FIREBASE_STORAGE_BUCKET = os.environ.get("FIREBASE_STORAGE_BUCKET", "").strip()
-FIREBASE_MESSAGING_SENDER_ID = os.environ.get("FIREBASE_MESSAGING_SENDER_ID", "").strip()
-FIREBASE_APP_ID = os.environ.get("FIREBASE_APP_ID", "").strip()
-FIREBASE_MEASUREMENT_ID = os.environ.get("FIREBASE_MEASUREMENT_ID", "").strip()
-FIREBASE_SERVICE_ACCOUNT_KEY = os.environ.get("FIREBASE_SERVICE_ACCOUNT_KEY", "").strip()
+FIREBASE_API_KEY = _clean_env("FIREBASE_API_KEY")
+FIREBASE_AUTH_DOMAIN = _clean_env("FIREBASE_AUTH_DOMAIN")
+FIREBASE_PROJECT_ID = _clean_env("FIREBASE_PROJECT_ID")
+FIREBASE_STORAGE_BUCKET = _clean_env("FIREBASE_STORAGE_BUCKET")
+FIREBASE_MESSAGING_SENDER_ID = _clean_env("FIREBASE_MESSAGING_SENDER_ID")
+FIREBASE_APP_ID = _clean_env("FIREBASE_APP_ID")
+FIREBASE_MEASUREMENT_ID = _clean_env("FIREBASE_MEASUREMENT_ID")
+FIREBASE_SERVICE_ACCOUNT_KEY = _clean_env("FIREBASE_SERVICE_ACCOUNT_KEY")
+FIREBASE_REQUIRE_EMAIL_VERIFIED = _clean_env("FIREBASE_REQUIRE_EMAIL_VERIFIED", "0") == "1"
+_FIREBASE_HAS_CREDENTIAL = False
 
 # Initialize firebase-admin if service account exists or with project ID
 try:
@@ -89,10 +95,12 @@ try:
         if FIREBASE_SERVICE_ACCOUNT_KEY and os.path.exists(FIREBASE_SERVICE_ACCOUNT_KEY):
             cred = fb_credentials.Certificate(FIREBASE_SERVICE_ACCOUNT_KEY)
             firebase_admin.initialize_app(cred)
+            _FIREBASE_HAS_CREDENTIAL = True
             print("[firebase] Initialized with custom service account")
         elif os.path.exists(local_sa):
             cred = fb_credentials.Certificate(local_sa)
             firebase_admin.initialize_app(cred)
+            _FIREBASE_HAS_CREDENTIAL = True
             print("[firebase] Initialized with local serviceAccountKey.json")
         elif FIREBASE_PROJECT_ID:
             firebase_admin.initialize_app(options={"projectId": FIREBASE_PROJECT_ID})
@@ -101,23 +109,39 @@ except Exception as _fb_err:
     print("[firebase] Notice:", _fb_err)
 
 
-def verify_firebase_id_token(id_token):
-    """Verifies a Firebase ID token via firebase-admin, google-auth certs, or Identity Toolkit."""
-    if not id_token:
-        return None
+def _is_email_allowed_unverified(decoded, sign_in_provider=None):
+    """Allow password-authenticated pre-registered admin accounts even if Firebase email_verified is False."""
+    verified_flag = decoded.get("email_verified") if "email_verified" in decoded else decoded.get("emailVerified")
+    if verified_flag not in (False, "false", "False"):
+        return True
+    if FIREBASE_REQUIRE_EMAIL_VERIFIED:
+        return False
+    provider = sign_in_provider or (decoded.get("firebase") or {}).get("sign_in_provider")
+    return provider == "password"
 
-    # Method 1: Try firebase-admin SDK if apps are initialized
-    try:
-        import firebase_admin
-        from firebase_admin import auth as fb_auth
-        if firebase_admin._apps:
-            decoded = fb_auth.verify_id_token(id_token)
-            if decoded and decoded.get("email"):
-                if decoded.get("email_verified") is False:
-                    return None
-                return decoded.get("email").strip().lower()
-    except Exception as exc:
-        print(f"[firebase-verify] Method 1 failed: {type(exc).__name__}")
+
+def verify_firebase_id_token_detailed(id_token):
+    """Verifies a Firebase ID token and returns (email, error_summary)."""
+    if not id_token:
+        return None, "missing idToken"
+
+    reasons = []
+
+    # Method 1: Try firebase-admin SDK only if credential-backed (projectId-only fails with DefaultCredentialsError)
+    if _FIREBASE_HAS_CREDENTIAL:
+        try:
+            import firebase_admin
+            from firebase_admin import auth as fb_auth
+            if firebase_admin._apps:
+                decoded = fb_auth.verify_id_token(id_token, clock_skew_seconds=60)
+                if decoded and decoded.get("email"):
+                    if not _is_email_allowed_unverified(decoded):
+                        return None, "admin email is not verified in Firebase Auth"
+                    return decoded.get("email").strip().lower(), None
+        except Exception as exc:
+            reason = f"M1:{type(exc).__name__}"
+            reasons.append(reason)
+            print(f"[firebase-verify] {reason}")
 
     # Method 2: Cryptographic Firebase ID token verification via google-auth public certs (no API key needed)
     try:
@@ -127,18 +151,31 @@ def verify_firebase_id_token(id_token):
             id_token,
             google_requests.Request(),
             audience=FIREBASE_PROJECT_ID or None,
+            clock_skew_in_seconds=60,
         )
         if decoded and decoded.get("email"):
-            if decoded.get("email_verified") in (False, "false", "False"):
-                return None
-            return decoded.get("email").strip().lower()
+            if not _is_email_allowed_unverified(decoded):
+                return None, "admin email is not verified in Firebase Auth"
+            return decoded.get("email").strip().lower(), None
+        reasons.append("M2:missing_email")
     except Exception as exc:
-        print(f"[firebase-verify] Method 2 failed: {type(exc).__name__}")
+        msg = str(exc).lower()
+        if "expired" in msg:
+            reason = "M2:token_expired"
+        elif "too early" in msg:
+            reason = "M2:clock_skew"
+        elif "audience" in msg:
+            reason = "M2:project_mismatch"
+        else:
+            reason = f"M2:{type(exc).__name__}"
+        reasons.append(reason)
+        print(f"[firebase-verify] {reason}")
 
     # Method 3: Google Identity Toolkit accounts:lookup (includes Referer for HTTP-referrer-restricted keys)
     if FIREBASE_API_KEY:
         try:
             import json
+            import urllib.error
             import urllib.request
             from flask import has_request_context, request as flask_request
             lookup_url = f"https://identitytoolkit.googleapis.com/v1/accounts:lookup?key={FIREBASE_API_KEY}"
@@ -152,10 +189,10 @@ def verify_firebase_id_token(id_token):
                     or flask_request.url_root
                     or ""
                 ).strip()
-            if not referer and FIREBASE_AUTH_DOMAIN:
+            if not referer and FIREBASE_AUTH_DOMAIN and "." in FIREBASE_AUTH_DOMAIN:
                 referer = f"https://{FIREBASE_AUTH_DOMAIN}/"
-            if referer:
-                if referer.startswith("http") and "/" not in referer.split("://", 1)[1]:
+            if referer.startswith("http"):
+                if "/" not in referer.split("://", 1)[1]:
                     referer = f"{referer}/"
                 req_headers["Referer"] = referer
             req = urllib.request.Request(lookup_url, data=post_body, headers=req_headers)
@@ -164,11 +201,21 @@ def verify_firebase_id_token(id_token):
                     data = json.loads(resp.read().decode("utf-8"))
                     users = data.get("users", [])
                     if users and users[0].get("email"):
-                        if users[0].get("emailVerified") is False:
-                            return None
-                        return users[0]["email"].strip().lower()
+                        u0 = users[0]
+                        providers = [p.get("providerId") for p in u0.get("providerUserInfo", []) if isinstance(p, dict)]
+                        provider = "password" if "password" in providers else (providers[0] if providers else None)
+                        if not _is_email_allowed_unverified(u0, sign_in_provider=provider):
+                            return None, "admin email is not verified in Firebase Auth"
+                        return u0["email"].strip().lower(), None
+                    reasons.append("M3:no_user")
+        except urllib.error.HTTPError as exc:
+            reason = f"M3:HTTP_{exc.code}"
+            reasons.append(reason)
+            print(f"[firebase-verify] {reason}")
         except Exception as exc:
-            print(f"[firebase-verify] Method 3 failed: {type(exc).__name__}")
+            reason = f"M3:{type(exc).__name__}"
+            reasons.append(reason)
+            print(f"[firebase-verify] {reason}")
 
     # Method 4: Google OAuth2 tokeninfo fallback
     try:
@@ -182,18 +229,26 @@ def verify_firebase_id_token(id_token):
                 email = data.get("email")
                 aud = data.get("aud")
                 if FIREBASE_PROJECT_ID and aud and aud != FIREBASE_PROJECT_ID:
-                    return None
-                if data.get("email_verified") in (False, "false", "False"):
-                    return None
+                    return None, "M4:project_mismatch"
+                if data.get("email_verified") in (False, "false", "False") and FIREBASE_REQUIRE_EMAIL_VERIFIED:
+                    return None, "admin email is not verified"
                 if email:
-                    return email.strip().lower()
+                    return email.strip().lower(), None
     except Exception as exc:
-        print(f"[firebase-verify] Method 4 failed: {type(exc).__name__}")
+        reason = f"M4:{type(exc).__name__}"
+        reasons.append(reason)
+        print(f"[firebase-verify] {reason}")
 
-    return None
+    return None, (", ".join(reasons) if reasons else "verification failed")
 
-ADMIN_EMAIL_DEFAULT = os.environ.get("ADMIN_EMAIL", "").strip().lower()
-ADMIN_PASSWORD_DEFAULT = os.environ.get("ADMIN_PASSWORD", "").strip()
+
+def verify_firebase_id_token(id_token):
+    """Verifies a Firebase ID token and returns normalized email or None."""
+    email, _ = verify_firebase_id_token_detailed(id_token)
+    return email
+
+ADMIN_EMAIL_DEFAULT = _clean_env("ADMIN_EMAIL").lower()
+ADMIN_PASSWORD_DEFAULT = _clean_env("ADMIN_PASSWORD")
 
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_MINUTES = 10
@@ -720,10 +775,11 @@ def login():
 
     # 1. Firebase Auth Verification
     if id_token:
-        verified_email = verify_firebase_id_token(id_token)
+        verified_email, verify_err = verify_firebase_id_token_detailed(id_token)
         if not verified_email:
             record_attempt(ip, success=False)
-            return jsonify({"error": "Firebase authentication verification failed or token expired."}), 401
+            detail = f" ({verify_err})" if verify_err else ""
+            return jsonify({"error": f"Firebase authentication verification failed or token expired{detail}."}), 401
 
     # 2. Direct Credentials Fallback
     elif email and password:

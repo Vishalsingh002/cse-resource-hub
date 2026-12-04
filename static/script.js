@@ -342,7 +342,7 @@ function getCurriculumSubjects(branchObj, semesterNum) {
   ) {
     return (CURRICULUM_REGISTRY.cse_core && CURRICULUM_REGISTRY.cse_core[s]) || [];
   }
-  if (bId === "me" || bCode.includes("me") || bCode.includes("mechanical")) {
+  if (bId === "me" || bId === "dip_me" || /\bme\b/.test(bCode) || bCode.includes("mechanical")) {
     return (CURRICULUM_REGISTRY.me && CURRICULUM_REGISTRY.me[s]) || [];
   }
   if (bId === "ce" || bCode.includes("civil")) {
@@ -394,14 +394,24 @@ const state = {
   papers: [],           // currently visible list in cards/search
   branches: DEFAULT_BRANCHES,
   types: DEFAULT_TYPES,
-  semesters: [1, 2, 3, 4, 5, 6, 7, 8],
+  semesters: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
   isAdmin: false,
-  adminEmail: "evior0364@gmail.com",
+  adminEmail: "",
   adminDiscovered: false,
   pendingCount: 0,
   requestsCount: 0,
   pendingPapers: [],
   feedbackRequests: [],
+  adminOverview: null,
+  trafficStats: null,
+  systemHealth: null,
+  recentAttempts: [],
+  selectedPendingIds: new Set(),
+  pendingFilterQ: "",
+  libraryFilterQ: "",
+  libraryFilterType: "all",
+  requestFilter: "all",
+  activeAdminTab: "dashboard",
   filters: {
     branch: "all",
     semester: "",
@@ -409,7 +419,7 @@ const state = {
     q: "",
   },
   subject: "",
-  viewMode: "folders",  // default to folder directory mode (matching screenshot 5)
+  viewMode: "folders",  // default to folder directory mode
   folderLevel: "root",  // "root", "dept", "branch", "semester", "subject", "category"
   folderDept: null,
   folderBranch: null,
@@ -482,8 +492,14 @@ async function api(path, options = {}) {
 }
 
 // ---------------------------------------------------------------------
-// Helper: Matches Branch (with Specialization Aliases)
+// Helper: Matches Branch (with Word-Boundary Alias Matching)
 // ---------------------------------------------------------------------
+function hasWordToken(haystack, needle) {
+  if (!haystack || !needle) return false;
+  const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(^|[^a-z0-9])${escaped}([^a-z0-9]|$)`).test(haystack);
+}
+
 function matchesBranch(paperBranch, branchObj) {
   if (!paperBranch || !branchObj) return false;
   if (branchObj.id === "all") return true;
@@ -495,22 +511,22 @@ function matchesBranch(paperBranch, branchObj) {
   // 1. Direct equality
   if (pb === bId || pb === bCode || pb === bName) return true;
 
-  // 2. Check branch aliases (e.g. Cyber Security & AI/ML inherit core CSE papers)
+  // 2. Check branch aliases using whole-word boundaries (prevents "ce" matching "science" or "me" matching "management")
   if (branchObj.aliases && branchObj.aliases.length > 0) {
     if (branchObj.aliases.some((a) => {
       const al = a.toLowerCase().trim();
-      return pb === al || pb.includes(al) || al.includes(pb);
+      return pb === al || hasWordToken(pb, al) || (pb.length >= 2 && hasWordToken(al, pb));
     })) {
       return true;
     }
   }
 
-  // 3. Fallback partial matching
+  // 3. Safe token-boundary fallback
   return (
-    bCode.includes(pb) ||
-    pb.includes(bCode) ||
-    bName.includes(pb) ||
-    pb.includes(bId)
+    hasWordToken(bCode, pb) ||
+    hasWordToken(pb, bCode) ||
+    hasWordToken(bName, pb) ||
+    hasWordToken(pb, bId)
   );
 }
 
@@ -840,8 +856,10 @@ function renderFolderDirectory() {
       emptyRow.className = "folder-empty-row";
       emptyRow.innerHTML = `
         <div>📁 No subjects or papers uploaded yet for <strong>${escapeHtml(b.code)} Semester ${s}</strong>.</div>
-        <button class="btn-contribute-mini" onclick="openUploadForContext('${escapeHtml(b.code)}', ${s})">+ Contribute First Paper</button>
+        <button type="button" class="btn-contribute-mini">+ Contribute First Paper</button>
       `;
+      const btn = emptyRow.querySelector(".btn-contribute-mini");
+      if (btn) btn.addEventListener("click", () => openUploadForContext(b.code, s));
       listEl.appendChild(emptyRow);
     } else {
       // Sort subjects: subjects with files first, then alphabetically
@@ -898,8 +916,10 @@ function renderFolderDirectory() {
       emptyRow.innerHTML = `
         <div>📁 No files uploaded yet for <strong>${escapeHtml(subj)}</strong>.</div>
         <p style="font-size:12px;color:var(--text-muted);margin:0;">Be the first student to upload a question paper or notes for this subject.</p>
-        <button class="btn-contribute-mini" onclick="openUploadForContext('${escapeHtml(b.code)}', ${s}, '${escapeHtml(subj)}')">+ Contribute Paper for this Subject</button>
+        <button type="button" class="btn-contribute-mini">+ Contribute Paper for this Subject</button>
       `;
+      const btn = emptyRow.querySelector(".btn-contribute-mini");
+      if (btn) btn.addEventListener("click", () => openUploadForContext(b.code, s, subj));
       listEl.appendChild(emptyRow);
     } else {
       // Group papers into categories (folders based on what PDFs are inside)
@@ -1009,8 +1029,10 @@ function renderFolderDirectory() {
       emptyRow.className = "folder-empty-row";
       emptyRow.innerHTML = `
         <div>📁 No files found in <strong>${escapeHtml(catName)}</strong>.</div>
-        <button class="btn-contribute-mini" onclick="openUploadForContext('${escapeHtml(b.code)}', ${s}, '${escapeHtml(subj)}', '${escapeHtml(catKey)}')">+ Contribute Paper</button>
+        <button type="button" class="btn-contribute-mini">+ Contribute Paper</button>
       `;
+      const btn = emptyRow.querySelector(".btn-contribute-mini");
+      if (btn) btn.addEventListener("click", () => openUploadForContext(b.code, s, subj, catKey));
       listEl.appendChild(emptyRow);
     } else {
       categoryPapers.sort((a, b) => (b.title || "").localeCompare(a.title || ""));
@@ -1298,7 +1320,6 @@ async function checkSession() {
     const data = await api("/api/session");
     state.isAdmin = Boolean(data.logged_in || data.loggedIn);
     if (data.email) state.adminEmail = data.email;
-    else if (state.isAdmin && !state.adminEmail) state.adminEmail = "evior0364@gmail.com";
     updateAdminUI();
   } catch (e) {
     state.isAdmin = false;
@@ -1310,7 +1331,7 @@ function updateAdminUI() {
   if (el("adminBtn")) {
     el("adminBtn").classList.toggle("hidden", state.isAdmin || !state.adminDiscovered);
   }
-  const email = state.adminEmail || "evior0364@gmail.com";
+  const email = state.adminEmail || "Administrator";
   if (el("adminDisplayEmail")) el("adminDisplayEmail").textContent = email;
   if (el("adminAvatarInitials")) el("adminAvatarInitials").textContent = getInitials(email);
   if (el("accountAdminEmail")) el("accountAdminEmail").textContent = email;
@@ -1320,7 +1341,10 @@ function updateAdminUI() {
 
 async function reloadData() {
   await fetchAllPapers();
-  renderFolderDirectory();
+  if (state.isAdmin && el("moderationModal") && !el("moderationModal").classList.contains("hidden")) {
+    renderAdminLibrary();
+    updateAdminKPIs();
+  }
 }
 
 async function deletePaper(id) {
@@ -1329,13 +1353,16 @@ async function deletePaper(id) {
     await api(`/api/papers/${id}`, { method: "DELETE" });
     showToast("Resource removed successfully.", "success");
     await reloadData();
+    await fetchAdminOverview();
   } catch (err) {
     showToast("Delete failed: " + err.message, "error");
   }
 }
 
 function openEditModal(id) {
-  const paper = state.allPapers.find((p) => String(p.id) === String(id));
+  const paper =
+    state.allPapers.find((p) => String(p.id) === String(id)) ||
+    state.pendingPapers.find((p) => String(p.id) === String(id));
   if (!paper) return;
   el("editPaperId").value = paper.id;
   el("editTitle").value = paper.title;
@@ -1375,7 +1402,9 @@ function resetImageInspectorState() {
 window.openAdminDocPreview = function(paperId, customDoc = null) {
   let doc = customDoc;
   if (!doc && paperId) {
-    doc = state.pendingPapers.find((p) => String(p.id) === String(paperId));
+    doc =
+      state.pendingPapers.find((p) => String(p.id) === String(paperId)) ||
+      state.allPapers.find((p) => String(p.id) === String(paperId));
   }
   if (!doc) {
     showToast("Document details not found.", "error");
@@ -1497,8 +1526,190 @@ window.openAdminDocPreview = function(paperId, customDoc = null) {
 
 async function openModerationPanel() {
   openModal("moderationModal");
-  switchAdminTab("pending");
-  await fetchPendingSubmissions();
+  switchAdminTab("dashboard");
+  await Promise.all([fetchPendingSubmissions(), fetchAdminOverview(), fetchAdminRequests()]);
+  renderAdminDashboard();
+}
+
+function updateAdminKPIs() {
+  const stats = state.adminOverview || {};
+  const approvedCount = typeof stats.approved_count === "number" ? stats.approved_count : state.allPapers.length;
+  const pendingCount = state.pendingPapers.length || stats.pending_count || 0;
+  const requestsCount = state.feedbackRequests.length || stats.requests_count || 0;
+  const totalDownloads = typeof stats.total_downloads === "number"
+    ? stats.total_downloads
+    : state.allPapers.reduce((acc, p) => acc + (p.downloads || 0), 0);
+
+  if (el("kpiPendingValue")) el("kpiPendingValue").textContent = pendingCount;
+  if (el("kpiApprovedValue")) el("kpiApprovedValue").textContent = approvedCount;
+  if (el("kpiDownloadsValue")) el("kpiDownloadsValue").textContent = totalDownloads.toLocaleString("en-IN");
+  if (el("kpiRequestsValue")) el("kpiRequestsValue").textContent = requestsCount;
+  if (el("adminLibraryCount")) el("adminLibraryCount").textContent = state.allPapers.length;
+}
+
+async function fetchAdminOverview() {
+  try {
+    const data = await api("/api/admin/overview");
+    state.adminOverview = data.stats || null;
+    state.trafficStats = data.traffic || null;
+    state.systemHealth = data.system_health || null;
+    state.recentAttempts = data.recent_attempts || [];
+    updateAdminKPIs();
+    renderAdminAuditLog();
+    renderAdminDashboard();
+  } catch (err) {
+    console.warn("Admin overview notice:", err);
+    updateAdminKPIs();
+  }
+}
+
+function renderAdminTraffic() {
+  const t = state.trafficStats || {};
+  if (el("trafficActiveNow")) el("trafficActiveNow").textContent = (t.active_now || 0).toLocaleString("en-IN");
+  if (el("trafficTodayVisitors")) el("trafficTodayVisitors").textContent = (t.today_visitors || 0).toLocaleString("en-IN");
+  if (el("trafficTodayViews")) el("trafficTodayViews").textContent = (t.today_views || 0).toLocaleString("en-IN");
+  if (el("trafficTotalVisitors")) el("trafficTotalVisitors").textContent = (t.total_visitors || 0).toLocaleString("en-IN");
+  if (el("trafficTotalViews")) el("trafficTotalViews").textContent = (t.total_views || 0).toLocaleString("en-IN");
+
+  const chartEl = el("trafficSevenDayChart");
+  if (!chartEl) return;
+  const series = Array.isArray(t.daily_series) ? t.daily_series : [];
+  if (series.length === 0) {
+    chartEl.innerHTML = `<div class="admin-audit-empty">Traffic data will appear as visitors browse.</div>`;
+    return;
+  }
+  const maxVal = Math.max(...series.map((d) => d.visitors || 0), 1);
+  chartEl.innerHTML = series.map((d) => {
+    const pct = d.visitors > 0 ? Math.max(12, Math.round((d.visitors / maxVal) * 100)) : 4;
+    const label = d.day ? d.day.slice(5) : "";
+    return `
+      <div class="traffic-bar-col" title="${escapeHtml(d.day)}: ${d.visitors} visitors, ${d.views} views">
+        <span class="traffic-bar-val">${d.visitors}</span>
+        <div class="traffic-bar-track">
+          <div class="traffic-bar-fill${d.visitors > 0 ? " has-hits" : ""}" style="height:${pct}%"></div>
+        </div>
+        <span class="traffic-bar-day">${escapeHtml(label)}</span>
+      </div>
+    `;
+  }).join("");
+}
+
+function renderAdminDashboard() {
+  renderAdminTraffic();
+
+  // 1. Pending Queue Snapshot
+  const snapEl = el("dashPendingSnapshot");
+  if (snapEl) {
+    if (state.pendingPapers.length === 0) {
+      snapEl.innerHTML = `
+        <div class="dash-empty-ok">
+          <span class="dash-ok-dot"></span>
+          <span>Queue is clear — no pending student submissions waiting.</span>
+        </div>
+      `;
+    } else {
+      snapEl.innerHTML = state.pendingPapers.slice(0, 3).map((p) => {
+        const typeLabel = TYPE_SHORT[p.type] || (p.type || "PYQ").toUpperCase();
+        return `
+          <div class="dash-item-row">
+            <div class="dash-item-main">
+              <div class="dash-item-title">${escapeHtml(p.title)}</div>
+              <div class="dash-item-meta">${escapeHtml(p.branch || "CSE")} &bull; Sem ${p.semester} &bull; ${escapeHtml(typeLabel)} &bull; By ${escapeHtml(p.contributor_name || "Student")}</div>
+            </div>
+            <div class="dash-item-actions">
+              <button type="button" class="btn-pending-inspect" data-dash-inspect="${p.id}">Inspect</button>
+              <button type="button" class="btn-pending-approve" data-dash-approve="${p.id}">Approve</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+      snapEl.querySelectorAll("[data-dash-inspect]").forEach((btn) => {
+        btn.addEventListener("click", () => openAdminDocPreview(btn.dataset.dashInspect));
+      });
+      snapEl.querySelectorAll("[data-dash-approve]").forEach((btn) => {
+        btn.addEventListener("click", () => approvePaper(btn.dataset.dashApprove));
+      });
+    }
+  }
+
+  // 2. Top Downloaded Resources
+  const topEl = el("dashTopDownloads");
+  if (topEl) {
+    const topPapers = [...state.allPapers]
+      .sort((a, b) => (b.downloads || 0) - (a.downloads || 0))
+      .slice(0, 4);
+    if (topPapers.length === 0) {
+      topEl.innerHTML = `<div class="admin-audit-empty">No published resources yet.</div>`;
+    } else {
+      topEl.innerHTML = topPapers.map((p, idx) => `
+        <div class="dash-item-row">
+          <div class="dash-item-main">
+            <div class="dash-item-title"><span class="dash-rank-num">#${idx + 1}</span> ${escapeHtml(p.title)}</div>
+            <div class="dash-item-meta">${escapeHtml(p.subject)} &bull; ${escapeHtml(p.branch || "CSE")} Sem ${p.semester}</div>
+          </div>
+          <span class="admin-dl-chip">${p.downloads || 0} dl</span>
+        </div>
+      `).join("");
+    }
+  }
+
+  // 3. Archive Coverage by Branch
+  const branchEl = el("dashBranchBreakdown");
+  if (branchEl) {
+    const counts = new Map();
+    state.allPapers.forEach((p) => {
+      const key = (p.branch || "CSE").trim().toUpperCase();
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
+    const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
+    if (sorted.length === 0) {
+      branchEl.innerHTML = `<div class="admin-audit-empty">No branch data available yet.</div>`;
+    } else {
+      branchEl.innerHTML = sorted.map(([branch, cnt]) => {
+        const pct = Math.max(8, Math.round((cnt / maxCount) * 100));
+        return `
+          <div class="dash-bar-row">
+            <div class="dash-bar-label">
+              <span>${escapeHtml(branch)}</span>
+              <strong>${cnt} ${cnt === 1 ? "file" : "files"}</strong>
+            </div>
+            <div class="dash-bar-track"><div class="dash-bar-fill" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  // 4. Top Contributors & System Health
+  const contribEl = el("dashTopContributors");
+  if (contribEl) {
+    const map = new Map();
+    state.allPapers.forEach((p) => {
+      const name = (p.contributor_name || "").trim();
+      if (!name || name.toLowerCase() === "anonymous" || name.toLowerCase() === "campus community") return;
+      map.set(name, (map.get(name) || 0) + 1);
+    });
+    const topContribs = Array.from(map.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3);
+    contribEl.innerHTML = topContribs.length === 0
+      ? `<span class="dash-contrib-empty">No named contributors yet.</span>`
+      : topContribs.map(([name, cnt], idx) => `
+          <div class="dash-contrib-chip">
+            <span class="dash-contrib-rank">${["🥇", "🥈", "🥉"][idx]}</span>
+            <span class="dash-contrib-name">${escapeHtml(name)}</span>
+            <span class="dash-contrib-cnt">${cnt}</span>
+          </div>
+        `).join("");
+  }
+
+  const healthEl = el("dashSystemHealth");
+  if (healthEl && state.systemHealth) {
+    healthEl.innerHTML = `
+      <div class="health-pill"><span class="health-dot"></span> DB: <strong>${escapeHtml(state.systemHealth.database)}</strong></div>
+      <div class="health-pill"><span class="health-dot"></span> Storage: <strong>${escapeHtml(state.systemHealth.storage)}</strong></div>
+      <div class="health-pill"><span class="health-dot"></span> Auth: <strong>${escapeHtml(state.systemHealth.auth)}</strong></div>
+    `;
+  }
 }
 
 async function fetchPendingSubmissions() {
@@ -1510,17 +1721,39 @@ async function fetchPendingSubmissions() {
     const data = await api("/api/admin/pending");
     state.pendingPapers = data.papers || [];
     state.pendingCount = state.pendingPapers.length;
+    state.selectedPendingIds.clear();
     updatePendingBadge();
+    updateAdminKPIs();
     renderPendingList();
   } catch (err) {
     listEl.innerHTML = `<p class="form-error">Failed to load pending queue: ${escapeHtml(err.message)}</p>`;
   }
 }
 
+function syncBulkSelectionUI() {
+  const count = state.selectedPendingIds.size;
+  const approveBtn = el("adminBulkApproveBtn");
+  const rejectBtn = el("adminBulkRejectBtn");
+  const countEl = el("adminSelectedCount");
+  const selectAllEl = el("adminSelectAllPending");
+
+  if (countEl) countEl.textContent = count;
+  if (approveBtn) approveBtn.classList.toggle("hidden", count === 0);
+  if (rejectBtn) rejectBtn.classList.toggle("hidden", count === 0);
+
+  if (selectAllEl) {
+    const visibleBoxes = document.querySelectorAll(".pending-select-cb");
+    selectAllEl.checked = visibleBoxes.length > 0 && count === visibleBoxes.length;
+  }
+}
+
 function renderPendingList() {
   const listEl = el("adminPendingList");
+  const toolbar = el("adminPendingToolbar");
   if (!listEl) return;
   listEl.innerHTML = "";
+
+  if (toolbar) toolbar.classList.toggle("hidden", state.pendingPapers.length === 0);
 
   if (state.pendingPapers.length === 0) {
     listEl.innerHTML = `
@@ -1551,7 +1784,24 @@ function renderPendingList() {
     return;
   }
 
-  state.pendingPapers.forEach((p) => {
+  const q = state.pendingFilterQ.trim().toLowerCase();
+  const filtered = q
+    ? state.pendingPapers.filter((p) =>
+        (p.title && p.title.toLowerCase().includes(q)) ||
+        (p.subject && p.subject.toLowerCase().includes(q)) ||
+        (p.code && p.code.toLowerCase().includes(q)) ||
+        (p.branch && p.branch.toLowerCase().includes(q)) ||
+        (p.contributor_name && p.contributor_name.toLowerCase().includes(q))
+      )
+    : state.pendingPapers;
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="admin-audit-empty">No pending items matched "${escapeHtml(state.pendingFilterQ)}".</div>`;
+    syncBulkSelectionUI();
+    return;
+  }
+
+  filtered.forEach((p) => {
     const card = document.createElement("div");
     card.className = "pending-card-pro";
     const previewUrl = p.filename.startsWith("http") ? p.filename : `/uploads/${encodeURIComponent(p.filename)}`;
@@ -1563,10 +1813,12 @@ function renderPendingList() {
     const ext = (p.original_name || p.filename || "").split('.').pop().toLowerCase().split('?')[0];
     const isImage = ["png", "jpg", "jpeg", "webp", "gif", "bmp"].includes(ext);
     const isPdf = ext === "pdf";
+    const isChecked = state.selectedPendingIds.has(String(p.id));
 
     card.innerHTML = `
       <div class="pending-card-header">
         <div class="pending-badge-group">
+          <input type="checkbox" class="pending-select-cb" data-select-id="${p.id}" ${isChecked ? "checked" : ""} aria-label="Select ${escapeHtml(p.title)}" />
           <span class="pending-branch-badge">${escapeHtml(p.branch || "CSE")}</span>
           <span class="pending-type-badge">${escapeHtml(typeLabel)}</span>
           <span class="pending-sem-badge">Semester ${p.semester}</span>
@@ -1615,10 +1867,13 @@ function renderPendingList() {
       </div>
 
       <div class="pending-actions-bar">
-        <div style="display: flex; align-items: center; gap: 6px;">
+        <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
           <button type="button" class="btn-pending-inspect" data-inspect-id="${p.id}">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
             Inspect ${isImage ? "Image" : (isPdf ? "PDF" : "Content")}
+          </button>
+          <button type="button" class="btn-pending-edit" data-pending-edit="${p.id}" title="Edit metadata before publishing">
+            Edit
           </button>
           <a href="${previewUrl}" target="_blank" rel="noopener noreferrer" class="btn-pending-ext" title="Open original file in new window">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
@@ -1639,8 +1894,19 @@ function renderPendingList() {
     listEl.appendChild(card);
   });
 
+  listEl.querySelectorAll(".pending-select-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const id = String(cb.dataset.selectId);
+      if (cb.checked) state.selectedPendingIds.add(id);
+      else state.selectedPendingIds.delete(id);
+      syncBulkSelectionUI();
+    });
+  });
   listEl.querySelectorAll("[data-inspect-id]").forEach((btn) => {
     btn.addEventListener("click", () => openAdminDocPreview(btn.dataset.inspectId));
+  });
+  listEl.querySelectorAll("[data-pending-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => openEditModal(btn.dataset.pendingEdit));
   });
   listEl.querySelectorAll("[data-approve]").forEach((btn) => {
     btn.addEventListener("click", () => approvePaper(btn.dataset.approve));
@@ -1648,14 +1914,39 @@ function renderPendingList() {
   listEl.querySelectorAll("[data-reject]").forEach((btn) => {
     btn.addEventListener("click", () => rejectPaper(btn.dataset.reject));
   });
+
+  syncBulkSelectionUI();
+}
+
+async function runBulkModeration(action) {
+  const ids = Array.from(state.selectedPendingIds);
+  if (ids.length === 0) return;
+  if (action === "reject" && !confirm(`Permanently reject and delete ${ids.length} selected submission(s)?`)) {
+    return;
+  }
+  try {
+    await api("/api/admin/bulk-action", {
+      method: "POST",
+      body: JSON.stringify({ action, ids }),
+    });
+    showToast(
+      action === "approve"
+        ? `${ids.length} submission(s) approved and published!`
+        : `${ids.length} submission(s) rejected.`,
+      "success"
+    );
+    state.selectedPendingIds.clear();
+    await Promise.all([fetchPendingSubmissions(), reloadData(), fetchAdminOverview()]);
+  } catch (err) {
+    showToast("Bulk action failed: " + err.message, "error");
+  }
 }
 
 async function approvePaper(id) {
   try {
     await api(`/api/admin/approve/${id}`, { method: "POST" });
     showToast("Resource approved and published live!", "success");
-    await fetchPendingSubmissions();
-    await reloadData();
+    await Promise.all([fetchPendingSubmissions(), reloadData(), fetchAdminOverview()]);
   } catch (err) {
     showToast("Approval failed: " + err.message, "error");
   }
@@ -1666,11 +1957,85 @@ async function rejectPaper(id) {
   try {
     await api(`/api/admin/reject/${id}`, { method: "POST" });
     showToast("Submission rejected.", "success");
-    await fetchPendingSubmissions();
-    await reloadData();
+    await Promise.all([fetchPendingSubmissions(), reloadData(), fetchAdminOverview()]);
   } catch (err) {
     showToast("Rejection failed: " + err.message, "error");
   }
+}
+
+function renderAdminLibrary() {
+  const listEl = el("adminLibraryList");
+  const showingEl = el("adminLibraryShowing");
+  if (!listEl) return;
+  listEl.innerHTML = "";
+
+  const q = state.libraryFilterQ.trim().toLowerCase();
+  const typeFilter = state.libraryFilterType;
+
+  const filtered = state.allPapers.filter((p) => {
+    if (typeFilter !== "all" && p.type !== typeFilter) return false;
+    if (!q) return true;
+    return (
+      (p.title && p.title.toLowerCase().includes(q)) ||
+      (p.subject && p.subject.toLowerCase().includes(q)) ||
+      (p.code && p.code.toLowerCase().includes(q)) ||
+      (p.branch && p.branch.toLowerCase().includes(q)) ||
+      (p.contributor_name && p.contributor_name.toLowerCase().includes(q))
+    );
+  });
+
+  if (showingEl) showingEl.textContent = `${filtered.length} of ${state.allPapers.length} items`;
+  if (el("adminLibraryCount")) el("adminLibraryCount").textContent = state.allPapers.length;
+
+  if (filtered.length === 0) {
+    listEl.innerHTML = `<div class="admin-audit-empty">No published resources match the current filter.</div>`;
+    return;
+  }
+
+  const fragment = document.createDocumentFragment();
+  filtered.slice(0, 100).forEach((p) => {
+    const row = document.createElement("div");
+    row.className = "admin-library-row";
+    const typeLabel = TYPE_SHORT[p.type] || p.type.toUpperCase();
+    row.innerHTML = `
+      <div class="admin-library-col-resource">
+        <div class="admin-library-title-row">
+          <span class="paper-file-tag ${p.fileClass}">${p.fileType}</span>
+          <span class="admin-library-title">${escapeHtml(p.title)}</span>
+        </div>
+        <div class="admin-library-meta">
+          <span>${escapeHtml(p.subject)}</span>
+          ${p.code ? `<span>&bull; <code>${escapeHtml(p.code)}</code></span>` : ""}
+          <span>&bull; By <strong>${escapeHtml(p.contributor_name)}</strong></span>
+        </div>
+      </div>
+      <div class="admin-library-col-branch">
+        <span class="pending-branch-badge">${escapeHtml(p.branch || "CSE")}</span>
+        <span class="pending-type-badge">${escapeHtml(typeLabel)}</span>
+        <span class="pending-sem-badge">Sem ${p.semester}</span>
+      </div>
+      <div class="admin-library-col-downloads">
+        <span class="admin-dl-chip">${p.downloads}</span>
+      </div>
+      <div class="admin-library-actions">
+        <button type="button" class="btn-pending-inspect" data-lib-inspect="${p.id}" title="Inspect file">Inspect</button>
+        <button type="button" class="btn-pending-edit" data-lib-edit="${p.id}" title="Edit metadata">Edit</button>
+        <button type="button" class="btn-pending-reject" data-lib-delete="${p.id}" title="Delete resource">Delete</button>
+      </div>
+    `;
+    fragment.appendChild(row);
+  });
+  listEl.appendChild(fragment);
+
+  listEl.querySelectorAll("[data-lib-inspect]").forEach((btn) => {
+    btn.addEventListener("click", () => openAdminDocPreview(btn.dataset.libInspect));
+  });
+  listEl.querySelectorAll("[data-lib-edit]").forEach((btn) => {
+    btn.addEventListener("click", () => openEditModal(btn.dataset.libEdit));
+  });
+  listEl.querySelectorAll("[data-lib-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => deletePaper(btn.dataset.libDelete));
+  });
 }
 
 async function fetchAdminRequests() {
@@ -1687,6 +2052,7 @@ async function fetchAdminRequests() {
       reqBadge.textContent = state.requestsCount;
       reqBadge.classList.toggle("has-count", state.requestsCount > 0);
     }
+    updateAdminKPIs();
     renderAdminRequestsList();
   } catch (err) {
     listEl.innerHTML = `<p class="form-error">Failed to load requests: ${escapeHtml(err.message)}</p>`;
@@ -1698,7 +2064,16 @@ function renderAdminRequestsList() {
   if (!listEl) return;
   listEl.innerHTML = "";
 
-  if (state.feedbackRequests.length === 0) {
+  const filter = state.requestFilter || "all";
+  const filtered = state.feedbackRequests.filter((req) => {
+    if (filter === "all") return true;
+    if (filter === "report_issue") {
+      return req.category !== "dmca_takedown" && req.category !== "request_paper";
+    }
+    return req.category === filter;
+  });
+
+  if (filtered.length === 0) {
     listEl.innerHTML = `
       <div class="admin-empty-state-card">
         <div class="admin-empty-icon-wrap" style="background: rgba(99, 102, 241, 0.12); color: #818cf8; border-color: rgba(99, 102, 241, 0.25);">
@@ -1707,7 +2082,7 @@ function renderAdminRequestsList() {
           </svg>
         </div>
         <h3 class="admin-empty-title">Zero Pending Inquiries 🎉</h3>
-        <p class="admin-empty-subtitle">All student inquiries, missing paper requests, and takedown notices have been addressed. New student requests will appear here.</p>
+        <p class="admin-empty-subtitle">No pending student inquiries, missing paper requests, or takedown notices in this view.</p>
         <div class="admin-empty-actions">
           <button type="button" class="btn-admin-action" onclick="fetchAdminRequests()">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
@@ -1719,17 +2094,17 @@ function renderAdminRequestsList() {
     return;
   }
 
-  state.feedbackRequests.forEach((req) => {
+  filtered.forEach((req) => {
     const card = document.createElement("div");
-    card.className = "pending-card-pro";
+    const isDmca = req.category === "dmca_takedown";
+    card.className = `pending-card-pro${isDmca ? " is-dmca-priority" : ""}`;
     const dateFormatted = new Date(req.created_at).toLocaleDateString("en-IN", {
       day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"
     });
-    const isDmca = req.category === "dmca_takedown";
     card.innerHTML = `
       <div class="pending-card-header">
         <div class="pending-badge-group">
-          <span class="file-type-pill ${isDmca ? 'file-pdf' : 'file-doc'}">${escapeHtml(req.category.toUpperCase().replace('_', ' '))}</span>
+          <span class="file-type-pill ${isDmca ? 'file-pdf dmca-urgent-pill' : 'file-doc'}">${isDmca ? "⚠ " : ""}${escapeHtml(req.category.toUpperCase().replace('_', ' '))}</span>
           ${req.branch ? `<span class="pending-branch-badge">${escapeHtml(req.branch)}</span>` : ""}
         </div>
         <span class="pending-time-text">${dateFormatted}</span>
@@ -1759,7 +2134,7 @@ function renderAdminRequestsList() {
       </div>
 
       <div class="pending-actions-bar" style="justify-content: flex-end;">
-        <button class="btn btn-outline btn-sm" data-resolve-req="${req.id}">✓ Mark as Resolved</button>
+        <button class="btn-pending-approve" data-resolve-req="${req.id}">✓ Mark as Resolved</button>
       </div>
     `;
     listEl.appendChild(card);
@@ -1788,7 +2163,7 @@ function renderAdminRequestsList() {
       try {
         await api(`/api/admin/feedback/${btn.dataset.resolveReq}`, { method: "DELETE" });
         showToast("Request marked resolved!", "success");
-        await fetchAdminRequests();
+        await Promise.all([fetchAdminRequests(), fetchAdminOverview()]);
       } catch (err) {
         showToast("Failed to resolve: " + err.message, "error");
       }
@@ -1796,23 +2171,81 @@ function renderAdminRequestsList() {
   });
 }
 
+function renderAdminAuditLog() {
+  const listEl = el("adminAuditLogList");
+  if (!listEl) return;
+  const attempts = state.recentAttempts || [];
+  if (attempts.length === 0) {
+    listEl.innerHTML = `<div class="admin-audit-empty">No recent sign-in activity recorded.</div>`;
+    return;
+  }
+  listEl.innerHTML = attempts.map((a) => {
+    const ok = Boolean(a.success);
+    const ts = a.attempted_at ? new Date(a.attempted_at).toLocaleString("en-IN", {
+      day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"
+    }) : "Unknown";
+    return `
+      <div class="admin-audit-row">
+        <div class="audit-row-left">
+          <span class="audit-status-pill ${ok ? "audit-ok" : "audit-fail"}">${ok ? "SUCCESS" : "BLOCKED / FAIL"}</span>
+          <span class="audit-ip-text">${escapeHtml(a.ip || "Unknown IP")}</span>
+        </div>
+        <span class="audit-time-text">${escapeHtml(ts)}</span>
+      </div>
+    `;
+  }).join("");
+}
+
 function switchAdminTab(tab) {
-  const tabPending = el("adminTabPending");
-  const tabRequests = el("adminTabRequests");
-  const tabAccount = el("adminTabAccount");
-  const secPending = el("adminPendingSection");
-  const secRequests = el("adminRequestsSection");
-  const secAccount = el("adminAccountSection");
+  state.activeAdminTab = tab;
+  const meta = {
+    dashboard: {
+      title: "Executive Overview",
+      sub: "Real-time moderation queue health, archive analytics, and system telemetry.",
+    },
+    pending: {
+      title: "Pending Moderation Queue",
+      sub: "Inspect, edit, and verify student-contributed academic resources before publishing.",
+    },
+    library: {
+      title: "Published Vault Library",
+      sub: "Search, audit, edit metadata, or remove live resources across all branches.",
+    },
+    requests: {
+      title: "Student Requests & DMCA Desk",
+      sub: "Prioritize copyright takedown notices, missing paper requests, and bug reports.",
+    },
+    account: {
+      title: "Security, Credentials & Audit",
+      sub: "Manage administrator credentials, password recovery, and review authentication telemetry.",
+    },
+  };
+  if (meta[tab]) {
+    if (el("adminSectionTitle")) el("adminSectionTitle").textContent = meta[tab].title;
+    if (el("adminSectionSubtitle")) el("adminSectionSubtitle").textContent = meta[tab].sub;
+  }
 
-  if (tabPending) tabPending.classList.toggle("active", tab === "pending");
-  if (tabRequests) tabRequests.classList.toggle("active", tab === "requests");
-  if (tabAccount) tabAccount.classList.toggle("active", tab === "account");
+  const tabs = {
+    dashboard: [el("adminTabDashboard"), el("adminDashboardSection")],
+    pending: [el("adminTabPending"), el("adminPendingSection")],
+    library: [el("adminTabLibrary"), el("adminLibrarySection")],
+    requests: [el("adminTabRequests"), el("adminRequestsSection")],
+    account: [el("adminTabAccount"), el("adminAccountSection")],
+  };
 
-  if (secPending) secPending.classList.toggle("hidden", tab !== "pending");
-  if (secRequests) secRequests.classList.toggle("hidden", tab !== "requests");
-  if (secAccount) secAccount.classList.toggle("hidden", tab !== "account");
+  Object.entries(tabs).forEach(([key, [btn, sec]]) => {
+    const isActive = key === tab;
+    if (btn) {
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-selected", isActive ? "true" : "false");
+    }
+    if (sec) sec.classList.toggle("hidden", !isActive);
+  });
 
+  if (tab === "dashboard") renderAdminDashboard();
+  if (tab === "library") renderAdminLibrary();
   if (tab === "requests") fetchAdminRequests();
+  if (tab === "account") fetchAdminOverview();
 }
 
 // ---------------------------------------------------------------------
@@ -1993,15 +2426,126 @@ function bindEvents() {
   const adminPill = el("adminPill");
   if (adminPill) adminPill.addEventListener("click", openModerationPanel);
 
-  // Admin Tabs
+  // Admin Tabs & Executive Controls
+  const tabDashboard = el("adminTabDashboard");
+  if (tabDashboard) tabDashboard.addEventListener("click", () => switchAdminTab("dashboard"));
+
   const tabPending = el("adminTabPending");
   if (tabPending) tabPending.addEventListener("click", () => switchAdminTab("pending"));
+
+  const tabLibrary = el("adminTabLibrary");
+  if (tabLibrary) tabLibrary.addEventListener("click", () => switchAdminTab("library"));
 
   const tabRequests = el("adminTabRequests");
   if (tabRequests) tabRequests.addEventListener("click", () => switchAdminTab("requests"));
 
   const tabAccount = el("adminTabAccount");
   if (tabAccount) tabAccount.addEventListener("click", () => switchAdminTab("account"));
+
+  document.querySelectorAll("[data-kpi-tab]").forEach((card) => {
+    card.addEventListener("click", () => switchAdminTab(card.dataset.kpiTab));
+  });
+
+  const adminQuickPublishBtn = el("adminQuickPublishBtn");
+  if (adminQuickPublishBtn) {
+    adminQuickPublishBtn.addEventListener("click", () => {
+      closeModal("moderationModal");
+      openUploadModal();
+    });
+  }
+
+  const adminRefreshAllBtn = el("adminRefreshAllBtn");
+  if (adminRefreshAllBtn) {
+    adminRefreshAllBtn.addEventListener("click", async () => {
+      adminRefreshAllBtn.classList.add("is-spinning");
+      try {
+        await Promise.all([
+          fetchAllPapers(),
+          fetchPendingSubmissions(),
+          fetchAdminRequests(),
+          fetchAdminOverview(),
+        ]);
+        if (state.activeAdminTab === "library") renderAdminLibrary();
+        showToast("Admin console synced.", "success");
+      } finally {
+        adminRefreshAllBtn.classList.remove("is-spinning");
+      }
+    });
+  }
+
+  const adminPendingSearch = el("adminPendingSearch");
+  if (adminPendingSearch) {
+    adminPendingSearch.addEventListener("input", debounce((e) => {
+      state.pendingFilterQ = e.target.value || "";
+      renderPendingList();
+    }, 120));
+  }
+
+  const adminSelectAllPending = el("adminSelectAllPending");
+  if (adminSelectAllPending) {
+    adminSelectAllPending.addEventListener("change", () => {
+      const boxes = document.querySelectorAll(".pending-select-cb");
+      boxes.forEach((cb) => {
+        cb.checked = adminSelectAllPending.checked;
+        const id = String(cb.dataset.selectId);
+        if (cb.checked) state.selectedPendingIds.add(id);
+        else state.selectedPendingIds.delete(id);
+      });
+      syncBulkSelectionUI();
+    });
+  }
+
+  const adminBulkApproveBtn = el("adminBulkApproveBtn");
+  if (adminBulkApproveBtn) adminBulkApproveBtn.addEventListener("click", () => runBulkModeration("approve"));
+
+  const adminBulkRejectBtn = el("adminBulkRejectBtn");
+  if (adminBulkRejectBtn) adminBulkRejectBtn.addEventListener("click", () => runBulkModeration("reject"));
+
+  const adminLibrarySearch = el("adminLibrarySearch");
+  if (adminLibrarySearch) {
+    adminLibrarySearch.addEventListener("input", debounce((e) => {
+      state.libraryFilterQ = e.target.value || "";
+      renderAdminLibrary();
+    }, 120));
+  }
+
+  const adminLibraryTypeFilter = el("adminLibraryTypeFilter");
+  if (adminLibraryTypeFilter) {
+    adminLibraryTypeFilter.addEventListener("change", (e) => {
+      state.libraryFilterType = e.target.value || "all";
+      renderAdminLibrary();
+    });
+  }
+
+  document.querySelectorAll("[data-req-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll("[data-req-filter]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      state.requestFilter = btn.dataset.reqFilter || "all";
+      renderAdminRequestsList();
+    });
+  });
+
+  const newPasswordInput = el("newPassword");
+  if (newPasswordInput) {
+    newPasswordInput.addEventListener("input", () => {
+      const val = newPasswordInput.value || "";
+      const fill = el("passwordStrengthFill");
+      const text = el("passwordStrengthText");
+      if (!fill || !text) return;
+      let score = 0;
+      if (val.length >= 8) score++;
+      if (/[A-Z]/.test(val) && /[a-z]/.test(val)) score++;
+      if (/\d/.test(val)) score++;
+      if (/[^A-Za-z0-9]/.test(val)) score++;
+      const labels = ["Minimum 8 characters", "Weak password", "Fair password", "Strong password", "Executive strength"];
+      const colors = ["#475569", "#ef4444", "#f59e0b", "#38bdf8", "#10b981"];
+      fill.style.width = val.length === 0 ? "0%" : `${Math.max(20, score * 25)}%`;
+      fill.style.background = colors[score];
+      text.textContent = val.length === 0 ? labels[0] : labels[score];
+      text.style.color = val.length === 0 ? "#64748b" : colors[score];
+    });
+  }
 
   // Document Inspector Zoom & Rotate Controls
   const zoomIn = el("previewZoomInBtn");
@@ -2398,16 +2942,18 @@ function bindEvents() {
           }
         }
 
-        await api("/api/login", {
+        const loginData = await api("/api/login", {
           method: "POST",
           body: JSON.stringify(payload),
         });
         state.isAdmin = true;
+        if (loginData && loginData.email) state.adminEmail = loginData.email;
+        else if (payload.email) state.adminEmail = payload.email;
         closeModal("loginModal");
         loginForm.reset();
         updateAdminUI();
         showToast("Signed in as Administrator.", "success");
-        await fetchPendingSubmissions();
+        await Promise.all([fetchPendingSubmissions(), fetchAdminOverview()]);
       } catch (err) {
         if (errorEl) {
           errorEl.textContent = err.message;
@@ -2538,7 +3084,11 @@ function bindEvents() {
   const adminSendResetBtn = el("adminSendResetBtn");
   if (adminSendResetBtn) {
     adminSendResetBtn.addEventListener("click", async () => {
-      const email = state.adminEmail || "evior0364@gmail.com";
+      const email = state.adminEmail;
+      if (!email) {
+        showToast("Admin email not available for active session.", "error");
+        return;
+      }
       const origText = adminSendResetBtn.innerHTML;
       adminSendResetBtn.disabled = true;
       adminSendResetBtn.textContent = "Sending link...";
@@ -2559,26 +3109,29 @@ function bindEvents() {
     });
   }
 
-  // Admin Logout
-  const logoutBtn = el("logoutBtn");
-  if (logoutBtn) {
-    logoutBtn.addEventListener("click", async () => {
-      try {
-        const auth = getFirebaseAuth();
-        if (auth) {
-          await auth.signOut();
-        }
-      } catch (e) {
-        console.warn("Firebase signout notice:", e);
+  // Admin Logout (shared handler for Sidebar, Topbar, and Security Tab)
+  async function performAdminLogout() {
+    try {
+      const auth = getFirebaseAuth();
+      if (auth) {
+        await auth.signOut();
       }
-      await api("/api/logout", { method: "POST" });
-      state.isAdmin = false;
-      state.adminDiscovered = false;
-      closeModal("moderationModal");
-      updateAdminUI();
-      showToast("Signed out of Admin Portal.", "success");
-    });
+    } catch (e) {
+      console.warn("Firebase signout notice:", e);
+    }
+    await api("/api/logout", { method: "POST" });
+    state.isAdmin = false;
+    state.adminEmail = "";
+    state.adminDiscovered = false;
+    closeModal("moderationModal");
+    updateAdminUI();
+    showToast("Signed out of Admin Portal.", "success");
   }
+
+  ["logoutBtn", "sidebarLogoutBtn", "topbarLogoutBtn"].forEach((btnId) => {
+    const btn = el(btnId);
+    if (btn) btn.addEventListener("click", performAdminLogout);
+  });
 
   // Admin Edit Form
   const editForm = el("editForm");
@@ -2608,6 +3161,9 @@ function bindEvents() {
         editForm.reset();
         showToast("Changes saved successfully.", "success");
         await reloadData();
+        if (el("moderationModal") && !el("moderationModal").classList.contains("hidden")) {
+          await fetchPendingSubmissions();
+        }
       } catch (err) {
         if (errorEl) {
           errorEl.textContent = err.message;
@@ -2673,9 +3229,12 @@ function setViewMode(mode) {
 window.setViewMode = setViewMode;
 
 function escapeHtml(str) {
-  const div = document.createElement("div");
-  div.textContent = str || "";
-  return div.innerHTML;
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
 }
 
 // ---------------------------------------------------------------------
@@ -2704,6 +3263,9 @@ function escapeHtml(str) {
   try {
     await Promise.all([checkSession(), fetchAllPapers()]);
     setViewMode("folders"); // start in folder explorer mode
+    if (!state.isAdmin) {
+      fetch("/api/visit", { method: "POST", credentials: "same-origin" }).catch(() => {});
+    }
   } finally {
     if (loadingEl) loadingEl.classList.add("hidden");
   }

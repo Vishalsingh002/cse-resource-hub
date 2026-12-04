@@ -1,8 +1,10 @@
 import atexit
+import hashlib
 import os
 import secrets
 import sqlite3
 import time
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from functools import wraps
@@ -128,6 +130,8 @@ def verify_firebase_id_token(id_token):
                 aud = data.get("aud")
                 if FIREBASE_PROJECT_ID and aud and aud != FIREBASE_PROJECT_ID:
                     return None
+                if data.get("email_verified") in (False, "false", "False"):
+                    return None
                 if email:
                     return email.strip().lower()
     except Exception:
@@ -150,6 +154,8 @@ def verify_firebase_id_token(id_token):
                     data = json.loads(resp.read().decode("utf-8"))
                     users = data.get("users", [])
                     if users and users[0].get("email"):
+                        if users[0].get("emailVerified") is False:
+                            return None
                         return users[0]["email"].strip().lower()
         except Exception:
             pass
@@ -162,7 +168,7 @@ ADMIN_PASSWORD_DEFAULT = os.environ.get("ADMIN_PASSWORD", "ChangeMe123!").strip(
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_MINUTES = 10
 
-SEMESTERS = list(range(1, 9))
+SEMESTERS = list(range(1, 11))
 
 BRANCHES = [
     {"id": "all", "code": "ALL", "name": "All Branches"},
@@ -190,11 +196,19 @@ TYPES = {
 }
 
 app = Flask(__name__)
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", secrets.token_hex(32))
+_env_secret = os.environ.get("SECRET_KEY", "").strip()
+if _env_secret:
+    app.config["SECRET_KEY"] = _env_secret
+elif os.environ.get("VERCEL") and (TURSO_AUTH_TOKEN or CLOUDINARY_API_SECRET):
+    _derived = f"{TURSO_AUTH_TOKEN or ''}|{CLOUDINARY_API_SECRET or ''}|{FIREBASE_PROJECT_ID}"
+    app.config["SECRET_KEY"] = hashlib.sha256(_derived.encode("utf-8")).hexdigest()
+else:
+    app.config["SECRET_KEY"] = secrets.token_hex(32)
+
 app.config["MAX_CONTENT_LENGTH"] = MAX_FILE_BYTES
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
-app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SESSION_COOKIE_SECURE", "0") == "1"
+app.config["SESSION_COOKIE_SECURE"] = (os.environ.get("SESSION_COOKIE_SECURE", "0") == "1") or bool(os.environ.get("VERCEL"))
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
@@ -328,6 +342,71 @@ def close_db(_exc):
 
 # 👉 Nayi Line 1:
 _db_initialized = False
+_traffic_tables_ready = False
+
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def ensure_traffic_tables(db):
+    """Ensure visitor analytics and rate-limit tables exist even on pre-existing databases."""
+    global _traffic_tables_ready
+    if _traffic_tables_ready:
+        return
+    try:
+        db.execute("SELECT 1 FROM daily_traffic LIMIT 1")
+        db.execute("SELECT 1 FROM site_visitors LIMIT 1")
+        db.execute("SELECT 1 FROM rate_limits LIMIT 1")
+        _traffic_tables_ready = True
+        return
+    except Exception:
+        pass
+
+    traffic_stmts = [
+        """
+        CREATE TABLE IF NOT EXISTS daily_traffic (
+            day TEXT PRIMARY KEY,
+            page_views INTEGER DEFAULT 0,
+            unique_visitors INTEGER DEFAULT 0
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS site_visitors (
+            visitor_hash TEXT NOT NULL,
+            visit_day TEXT NOT NULL,
+            last_seen TEXT NOT NULL,
+            hits INTEGER DEFAULT 1,
+            PRIMARY KEY (visitor_hash, visit_day)
+        );
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS rate_limits (
+            bucket TEXT NOT NULL,
+            ip TEXT NOT NULL,
+            hits INTEGER NOT NULL DEFAULT 1,
+            window_start TEXT NOT NULL,
+            PRIMARY KEY (bucket, ip)
+        );
+        """,
+    ]
+    for stmt in traffic_stmts:
+        try:
+            db.execute(stmt)
+        except Exception:
+            pass
+    try:
+        db.commit()
+    except Exception:
+        pass
+    _traffic_tables_ready = True
+
+
+def _anonymous_visitor_hash():
+    ip = client_ip() or "0.0.0.0"
+    ua = (request.headers.get("User-Agent") or "")[:160]
+    salt = os.environ.get("SECRET_KEY") or FIREBASE_PROJECT_ID or "quantum-vault-salt"
+    raw = f"{ip}|{ua}|{salt}".encode("utf-8", errors="ignore")
+    return hashlib.sha256(raw).hexdigest()[:24]
+
 
 def init_db():
     global _db_initialized
@@ -335,9 +414,10 @@ def init_db():
         return
 
     db = get_db()
-    # Fast-path check: If papers table already exists, skip 17 slow remote DDL round-trips!
+    # Fast-path check: If papers table already exists, ensure auxiliary tables and skip full DDL!
     try:
         db.execute("SELECT 1 FROM papers LIMIT 1")
+        ensure_traffic_tables(db)
         _db_initialized = True
         return
     except Exception:
@@ -454,8 +534,76 @@ def admin_required(fn):
 
 
 def client_ip():
-    fwd = request.headers.get("X-Forwarded-For")
-    return fwd.split(",")[0].strip() if fwd else request.remote_addr
+    """Resolve client IP without trusting spoofable X-Forwarded-For directly."""
+    if os.environ.get("VERCEL"):
+        v_ip = request.headers.get("X-Vercel-Forwarded-For") or request.headers.get("X-Real-IP")
+        if v_ip:
+            return v_ip.split(",")[0].strip()
+    if os.environ.get("TRUST_PROXY") == "1":
+        fwd = request.headers.get("X-Forwarded-For")
+        if fwd:
+            return fwd.split(",")[-1].strip()
+    return request.remote_addr or "0.0.0.0"
+
+
+def check_rate_limit(bucket, max_hits, window_minutes=15):
+    """DB-backed sliding-window rate limiter keyed by (bucket, client_ip)."""
+    ip = client_ip()
+    db = get_db()
+    ensure_traffic_tables(db)
+    now_utc = datetime.now(timezone.utc)
+    cutoff = now_utc - timedelta(minutes=window_minutes)
+    row = db.execute(
+        "SELECT hits, window_start FROM rate_limits WHERE bucket = ? AND ip = ?",
+        (bucket, ip),
+    ).fetchone()
+    if row:
+        r = dict(row)
+        try:
+            win_start = datetime.fromisoformat(r["window_start"])
+            if win_start.tzinfo is None:
+                win_start = win_start.replace(tzinfo=timezone.utc)
+        except Exception:
+            win_start = cutoff - timedelta(seconds=1)
+
+        if win_start >= cutoff:
+            if int(r["hits"]) >= max_hits:
+                return False
+            db.execute(
+                "UPDATE rate_limits SET hits = hits + 1 WHERE bucket = ? AND ip = ?",
+                (bucket, ip),
+            )
+            db.commit()
+            return True
+
+        db.execute(
+            "UPDATE rate_limits SET hits = 1, window_start = ? WHERE bucket = ? AND ip = ?",
+            (now_utc.isoformat(), bucket, ip),
+        )
+        db.commit()
+        return True
+
+    db.execute(
+        "INSERT INTO rate_limits (bucket, ip, hits, window_start) VALUES (?, ?, 1, ?)",
+        (bucket, ip, now_utc.isoformat()),
+    )
+    db.commit()
+    return True
+
+
+def is_valid_cloudinary_url(url):
+    """Allow only HTTPS URLs hosted under our configured Cloudinary cloud name."""
+    if not url or not CLOUDINARY_CLOUD_NAME:
+        return False
+    try:
+        parsed = urllib.parse.urlparse(url)
+        return (
+            parsed.scheme == "https"
+            and parsed.netloc.lower() == "res.cloudinary.com"
+            and parsed.path.startswith(f"/{CLOUDINARY_CLOUD_NAME}/")
+        )
+    except Exception:
+        return False
 
 
 def is_locked_out(ip):
@@ -551,7 +699,7 @@ def login():
         admin = db.execute("SELECT * FROM admins WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
         if admin and check_password_hash(admin["password_hash"], password):
             verified_email = admin["email"].strip().lower()
-        elif email == ADMIN_EMAIL_DEFAULT and password == ADMIN_PASSWORD_DEFAULT:
+        elif not admin and email == ADMIN_EMAIL_DEFAULT and password == ADMIN_PASSWORD_DEFAULT:
             verified_email = ADMIN_EMAIL_DEFAULT
         else:
             record_attempt(ip, success=False)
@@ -716,6 +864,8 @@ def list_papers():
 def cloudinary_sign():
     if not (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET):
         return jsonify({"enabled": False})
+    if not session.get("admin_id") and not check_rate_limit("cloudinary_sign", max_hits=15, window_minutes=15):
+        return jsonify({"error": "Too many upload signature requests. Please wait a few minutes."}), 429
     try:
         import cloudinary.utils
         timestamp = int(time.time())
@@ -738,6 +888,9 @@ def cloudinary_sign():
 
 @app.route("/api/upload", methods=["POST"])
 def upload_paper():
+    if not session.get("admin_id") and not check_rate_limit("upload", max_hits=10, window_minutes=15):
+        return jsonify({"error": "Upload rate limit reached. Please try again in 15 minutes."}), 429
+
     # Support both JSON (from client direct upload) and standard multipart FormData
     is_json = request.is_json
     data = request.get_json(silent=True) or {} if is_json else {}
@@ -764,14 +917,18 @@ def upload_paper():
     if not title or not subject or not semester or not type_:
         return jsonify({"error": "Title, Subject, Semester, and Type are required."}), 400
     if semester not in SEMESTERS:
-        return jsonify({"error": "Invalid semester (must be 1 to 8)."}), 400
+        return jsonify({"error": "Invalid semester (must be 1 to 10)."}), 400
     if type_ not in TYPES:
         return jsonify({"error": "Invalid resource type."}), 400
 
     # 1. Direct Cloudinary Upload from client
     if file_url:
+        if not is_valid_cloudinary_url(file_url):
+            return jsonify({"error": "Invalid file URL origin. Direct uploads must use the configured cloud storage."}), 400
         stored_file_ref = file_url
         safe_name = secure_filename(original_name) if original_name else f"{title[:40]}.pdf"
+        if safe_name and not allowed_file(safe_name):
+            return jsonify({"error": "Unsupported file type. Allowed: PDF, Word, PPT, Images."}), 400
     else:
         # 2. Server-side file upload fallback
         if not file or file.filename == "":
@@ -863,6 +1020,184 @@ def list_contributors():
 # Admin Moderation API
 # ---------------------------------------------------------------------------
 
+def _remove_local_file(filename):
+    """Remove a locally stored upload if it is not an external URL."""
+    if filename and not filename.startswith("http"):
+        file_path = os.path.join(UPLOAD_DIR, filename)
+        if os.path.exists(file_path):
+            try:
+                os.remove(file_path)
+            except Exception:
+                pass
+
+
+@app.route("/api/visit", methods=["POST"])
+def record_visit():
+    """Privacy-friendly anonymous page visit beacon (hashes IP+UA, stores zero PII)."""
+    if session.get("admin_id"):
+        return jsonify({"ok": True, "skipped": "admin"})
+
+    db = get_db()
+    ensure_traffic_tables(db)
+
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat()
+    today_ist = now_utc.astimezone(IST_TZ).strftime("%Y-%m-%d")
+    v_hash = _anonymous_visitor_hash()
+
+    try:
+        existing = db.execute(
+            "SELECT hits FROM site_visitors WHERE visitor_hash = ? AND visit_day = ?",
+            (v_hash, today_ist),
+        ).fetchone()
+        is_new_today = existing is None
+
+        if is_new_today:
+            db.execute(
+                "INSERT INTO site_visitors (visitor_hash, visit_day, last_seen, hits) VALUES (?, ?, ?, 1)",
+                (v_hash, today_ist, now_iso),
+            )
+        else:
+            db.execute(
+                "UPDATE site_visitors SET last_seen = ?, hits = COALESCE(hits, 0) + 1 WHERE visitor_hash = ? AND visit_day = ?",
+                (now_iso, v_hash, today_ist),
+            )
+
+        day_row = db.execute("SELECT day FROM daily_traffic WHERE day = ?", (today_ist,)).fetchone()
+        if day_row is None:
+            db.execute(
+                "INSERT INTO daily_traffic (day, page_views, unique_visitors) VALUES (?, 1, ?)",
+                (today_ist, 1 if is_new_today else 0),
+            )
+        else:
+            db.execute(
+                "UPDATE daily_traffic SET page_views = COALESCE(page_views, 0) + 1, unique_visitors = COALESCE(unique_visitors, 0) + ? WHERE day = ?",
+                (1 if is_new_today else 0, today_ist),
+            )
+
+        # Keep site_visitors compact (retain 30 days for active/unique lookups)
+        cutoff_day = (now_utc.astimezone(IST_TZ) - timedelta(days=30)).strftime("%Y-%m-%d")
+        db.execute("DELETE FROM site_visitors WHERE visit_day < ?", (cutoff_day,))
+        db.commit()
+    except Exception:
+        pass
+
+    return jsonify({"ok": True})
+
+
+@app.route("/api/admin/overview")
+@admin_required
+def admin_overview():
+    db = get_db()
+    ensure_traffic_tables(db)
+    stats = {
+        "approved_count": 0,
+        "pending_count": 0,
+        "requests_count": 0,
+        "dmca_count": 0,
+        "total_downloads": 0,
+    }
+    try:
+        row = db.execute(
+            """SELECT
+                SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
+                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                COALESCE(SUM(CASE WHEN status = 'approved' THEN COALESCE(downloads, 0) ELSE 0 END), 0) AS total_downloads
+               FROM papers"""
+        ).fetchone()
+        if row:
+            r_dict = dict(row)
+            stats["approved_count"] = int(r_dict.get("approved_count") or 0)
+            stats["pending_count"] = int(r_dict.get("pending_count") or 0)
+            stats["total_downloads"] = int(r_dict.get("total_downloads") or 0)
+    except Exception:
+        pass
+
+    try:
+        req_row = db.execute(
+            """SELECT
+                COUNT(*) AS requests_count,
+                SUM(CASE WHEN category = 'dmca_takedown' THEN 1 ELSE 0 END) AS dmca_count
+               FROM feedback_requests"""
+        ).fetchone()
+        if req_row:
+            rq = dict(req_row)
+            stats["requests_count"] = int(rq.get("requests_count") or 0)
+            stats["dmca_count"] = int(rq.get("dmca_count") or 0)
+    except Exception:
+        pass
+
+    now_utc = datetime.now(timezone.utc)
+    today_ist = now_utc.astimezone(IST_TZ).strftime("%Y-%m-%d")
+    active_cutoff = (now_utc - timedelta(minutes=15)).isoformat()
+    traffic = {
+        "active_now": 0,
+        "today_visitors": 0,
+        "today_views": 0,
+        "total_visitors": 0,
+        "total_views": 0,
+        "daily_series": [],
+    }
+    try:
+        act_row = db.execute(
+            "SELECT COUNT(DISTINCT visitor_hash) AS cnt FROM site_visitors WHERE last_seen >= ?",
+            (active_cutoff,),
+        ).fetchone()
+        if act_row:
+            traffic["active_now"] = int(dict(act_row).get("cnt") or 0)
+
+        tot_row = db.execute(
+            "SELECT COALESCE(SUM(unique_visitors), 0) AS uv, COALESCE(SUM(page_views), 0) AS pv FROM daily_traffic"
+        ).fetchone()
+        if tot_row:
+            td = dict(tot_row)
+            traffic["total_visitors"] = int(td.get("uv") or 0)
+            traffic["total_views"] = int(td.get("pv") or 0)
+
+        days_list = [
+            (now_utc.astimezone(IST_TZ) - timedelta(days=offset)).strftime("%Y-%m-%d")
+            for offset in range(6, -1, -1)
+        ]
+        rows = db.execute(
+            "SELECT day, page_views, unique_visitors FROM daily_traffic WHERE day >= ? ORDER BY day ASC",
+            (days_list[0],),
+        ).fetchall()
+        day_map = {dict(r)["day"]: dict(r) for r in rows}
+
+        for d in days_list:
+            rec = day_map.get(d, {})
+            v = int(rec.get("unique_visitors") or 0)
+            pv = int(rec.get("page_views") or 0)
+            traffic["daily_series"].append({"day": d, "visitors": v, "views": pv})
+            if d == today_ist:
+                traffic["today_visitors"] = v
+                traffic["today_views"] = pv
+    except Exception:
+        pass
+
+    recent_attempts = []
+    try:
+        attempt_rows = db.execute(
+            "SELECT ip, attempted_at, success FROM login_attempts ORDER BY attempted_at DESC LIMIT 10"
+        ).fetchall()
+        recent_attempts = [dict(a) for a in attempt_rows]
+    except Exception:
+        pass
+
+    system_health = {
+        "database": "Turso Cloud" if (TURSO_DB_URL and TURSO_AUTH_TOKEN) else "Local SQLite",
+        "storage": "Cloudinary CDN" if (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY) else "Local Storage",
+        "auth": "Firebase + Session",
+    }
+
+    return jsonify({
+        "stats": stats,
+        "traffic": traffic,
+        "recent_attempts": recent_attempts,
+        "system_health": system_health,
+    })
+
+
 @app.route("/api/admin/pending")
 @admin_required
 def get_pending_papers():
@@ -889,19 +1224,40 @@ def reject_paper(paper_id):
     if not paper:
         return jsonify({"error": "Resource not found."}), 404
 
-    filename = paper["filename"]
-    if not filename.startswith("http"):
-        file_path = os.path.join(UPLOAD_DIR, filename)
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
-
+    _remove_local_file(paper["filename"])
     db.execute("DELETE FROM papers WHERE id = ?", (paper_id,))
     db.commit()
     invalidate_papers_cache()
     return jsonify({"ok": True, "message": "Submission rejected and removed."})
+
+
+@app.route("/api/admin/bulk-action", methods=["POST"])
+@admin_required
+def bulk_moderation_action():
+    data = request.get_json(silent=True) or {}
+    action = (data.get("action") or "").strip().lower()
+    raw_ids = data.get("ids") or []
+    try:
+        ids = [int(i) for i in raw_ids]
+    except (TypeError, ValueError):
+        return jsonify({"error": "Invalid paper IDs."}), 400
+
+    if action not in ("approve", "reject") or not ids:
+        return jsonify({"error": "Valid action and at least one ID are required."}), 400
+
+    db = get_db()
+    placeholders = ",".join("?" for _ in ids)
+    if action == "approve":
+        db.execute(f"UPDATE papers SET status = 'approved' WHERE id IN ({placeholders})", ids)
+    else:
+        rows = db.execute(f"SELECT filename FROM papers WHERE id IN ({placeholders})", ids).fetchall()
+        for r in rows:
+            _remove_local_file(r["filename"])
+        db.execute(f"DELETE FROM papers WHERE id IN ({placeholders})", ids)
+
+    db.commit()
+    invalidate_papers_cache()
+    return jsonify({"ok": True, "count": len(ids), "action": action})
 
 
 @app.route("/api/papers/<int:paper_id>", methods=["PUT"])
@@ -912,12 +1268,13 @@ def update_paper(paper_id):
     if not paper:
         return jsonify({"error": "Not found."}), 404
 
+    paper_dict = dict(paper)
     data = request.get_json(silent=True) or {}
     title = (data.get("title") or "").strip()
     subject = (data.get("subject") or "").strip()
     code = (data.get("code") or "").strip() or None
-    branch = (data.get("branch") or paper.get("branch") or "CSE").strip()
-    contributor_name = (data.get("contributor_name") or paper.get("contributor_name") or "Anonymous").strip()
+    branch = (data.get("branch") or paper_dict.get("branch") or "CSE").strip()
+    contributor_name = (data.get("contributor_name") or paper_dict.get("contributor_name") or "Anonymous").strip()
     semester = data.get("semester")
     type_ = data.get("type")
 
@@ -951,15 +1308,7 @@ def delete_paper(paper_id):
     if not paper:
         return jsonify({"error": "Not found."}), 404
 
-    filename = paper["filename"]
-    if not filename.startswith("http"):
-        file_path = os.path.join(UPLOAD_DIR, filename)
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
-
+    _remove_local_file(paper["filename"])
     db.execute("DELETE FROM papers WHERE id = ?", (paper_id,))
     db.commit()
     invalidate_papers_cache()
@@ -972,6 +1321,9 @@ def delete_paper(paper_id):
 
 @app.route("/api/feedback", methods=["POST"])
 def submit_feedback():
+    if not session.get("admin_id") and not check_rate_limit("feedback", max_hits=8, window_minutes=15):
+        return jsonify({"error": "Too many requests submitted. Please wait 15 minutes before submitting again."}), 429
+
     if request.is_json:
         data = request.get_json(silent=True) or {}
     else:
@@ -990,9 +1342,11 @@ def submit_feedback():
     attachment_ref = None
     if "file" in request.files:
         file = request.files["file"]
-        if file and file.filename and allowed_file(file.filename):
+        if file and file.filename:
+            if not allowed_file(file.filename):
+                return jsonify({"error": "Unsupported attachment type."}), 400
             safe_name = secure_filename(file.filename)
-            if cloudinary_configured:
+            if CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY:
                 try:
                     res = cloudinary.uploader.upload(
                         file,
@@ -1003,6 +1357,8 @@ def submit_feedback():
                 except Exception:
                     pass
             if not attachment_ref:
+                if os.environ.get("VERCEL"):
+                    return jsonify({"error": "Cloud attachment upload failed. Please try again without an attachment."}), 500
                 stored_name = f"req_{secrets.token_hex(6)}_{safe_name}"
                 file.save(os.path.join(UPLOAD_DIR, stored_name))
                 attachment_ref = stored_name
@@ -1041,10 +1397,14 @@ def delete_feedback(item_id):
 @app.route("/api/download/<int:paper_id>")
 def download_paper(paper_id):
     db = get_db()
-    cur = db.execute("SELECT filename, original_name, title FROM papers WHERE id = ?", (paper_id,))
+    cur = db.execute("SELECT filename, original_name, title, status FROM papers WHERE id = ?", (paper_id,))
     paper = cur.fetchone()
     if not paper:
         return jsonify({"error": "Resource not found"}), 404
+
+    paper_dict = dict(paper)
+    if paper_dict.get("status") != "approved" and not session.get("admin_id"):
+        return jsonify({"error": "Resource is pending verification and unavailable for download."}), 403
 
     try:
         db.execute("UPDATE papers SET downloads = COALESCE(downloads, 0) + 1 WHERE id = ?", (paper_id,))
@@ -1052,21 +1412,32 @@ def download_paper(paper_id):
     except Exception:
         pass
 
-    file_url = paper["filename"]
+    file_url = paper_dict["filename"]
 
     if file_url.startswith("http://") or file_url.startswith("https://"):
         if "/upload/" in file_url and "fl_attachment" not in file_url:
             file_url = file_url.replace("/upload/", "/upload/fl_attachment/")
         return redirect(file_url)
 
-    safe_download_name = paper.get("original_name") or f"{paper['title']}.pdf"
+    safe_download_name = paper_dict.get("original_name") or f"{paper_dict['title']}.pdf"
     return send_from_directory(UPLOAD_DIR, file_url, as_attachment=True, download_name=safe_download_name)
 
 
 @app.route("/uploads/<path:filename>")
 def get_upload(filename):
-    if filename.startswith("http://") or filename.startswith("https://"):
-        return redirect(filename)
+    # Prevent open redirect and block unapproved/private request files for non-admins
+    if "://" in filename or filename.startswith("//"):
+        return jsonify({"error": "Invalid file path."}), 400
+
+    is_admin = bool(session.get("admin_id"))
+    if not is_admin:
+        if filename.startswith("req_"):
+            return jsonify({"error": "Unauthorized"}), 403
+        db = get_db()
+        row = db.execute("SELECT status FROM papers WHERE filename = ?", (filename,)).fetchone()
+        if row and dict(row).get("status") != "approved":
+            return jsonify({"error": "Resource is pending verification."}), 403
+
     return send_from_directory(UPLOAD_DIR, filename, as_attachment=False)
 
 

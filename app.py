@@ -70,14 +70,14 @@ if CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY:
         secure=True,
     )
 
-# Firebase credentials
-FIREBASE_API_KEY = os.environ.get("FIREBASE_API_KEY", "AIzaSyBzn6tZXuP55s2PlqE46Q1x0l0M9W8yKVI").strip()
-FIREBASE_AUTH_DOMAIN = os.environ.get("FIREBASE_AUTH_DOMAIN", "q-resouce.firebaseapp.com").strip()
-FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "q-resouce").strip()
-FIREBASE_STORAGE_BUCKET = os.environ.get("FIREBASE_STORAGE_BUCKET", "q-resouce.firebasestorage.app").strip()
-FIREBASE_MESSAGING_SENDER_ID = os.environ.get("FIREBASE_MESSAGING_SENDER_ID", "759115183075").strip()
-FIREBASE_APP_ID = os.environ.get("FIREBASE_APP_ID", "1:759115183075:web:a11a63c09c35e087aaa6d6").strip()
-FIREBASE_MEASUREMENT_ID = os.environ.get("FIREBASE_MEASUREMENT_ID", "G-DNE72XVYFK").strip()
+# Firebase credentials (loaded strictly from environment variables / .env)
+FIREBASE_API_KEY = os.environ.get("FIREBASE_API_KEY", "").strip()
+FIREBASE_AUTH_DOMAIN = os.environ.get("FIREBASE_AUTH_DOMAIN", "").strip()
+FIREBASE_PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "").strip()
+FIREBASE_STORAGE_BUCKET = os.environ.get("FIREBASE_STORAGE_BUCKET", "").strip()
+FIREBASE_MESSAGING_SENDER_ID = os.environ.get("FIREBASE_MESSAGING_SENDER_ID", "").strip()
+FIREBASE_APP_ID = os.environ.get("FIREBASE_APP_ID", "").strip()
+FIREBASE_MEASUREMENT_ID = os.environ.get("FIREBASE_MEASUREMENT_ID", "").strip()
 FIREBASE_SERVICE_ACCOUNT_KEY = os.environ.get("FIREBASE_SERVICE_ACCOUNT_KEY", "").strip()
 
 # Initialize firebase-admin if service account exists or with project ID
@@ -162,8 +162,8 @@ def verify_firebase_id_token(id_token):
 
     return None
 
-ADMIN_EMAIL_DEFAULT = os.environ.get("ADMIN_EMAIL", "admin@college.edu").strip().lower()
-ADMIN_PASSWORD_DEFAULT = os.environ.get("ADMIN_PASSWORD", "ChangeMe123!").strip()
+ADMIN_EMAIL_DEFAULT = os.environ.get("ADMIN_EMAIL", "").strip().lower()
+ADMIN_PASSWORD_DEFAULT = os.environ.get("ADMIN_PASSWORD", "").strip()
 
 MAX_LOGIN_ATTEMPTS = 5
 LOCKOUT_MINUTES = 10
@@ -500,18 +500,20 @@ def init_db():
     except Exception:
         pass
 
-    try:
-        admin_row = db.execute("SELECT * FROM admins WHERE LOWER(email) = LOWER(?)", (ADMIN_EMAIL_DEFAULT,)).fetchone()
-        hashed = generate_password_hash(ADMIN_PASSWORD_DEFAULT)
-        now_time = datetime.now(timezone.utc).isoformat()
-        if not admin_row:
-            db.execute(
-                "INSERT INTO admins (email, password_hash, created_at) VALUES (?, ?, ?)",
-                (ADMIN_EMAIL_DEFAULT, hashed, now_time),
-            )
-            print(f"[setup] Admin created -> {ADMIN_EMAIL_DEFAULT}")
-    except Exception as e:
-        print("[setup] Admin check notice:", e)
+    if ADMIN_EMAIL_DEFAULT and ADMIN_PASSWORD_DEFAULT:
+        try:
+            admin_row = db.execute("SELECT * FROM admins WHERE LOWER(email) = LOWER(?)", (ADMIN_EMAIL_DEFAULT,)).fetchone()
+            hashed = generate_password_hash(ADMIN_PASSWORD_DEFAULT)
+            now_time = datetime.now(timezone.utc).isoformat()
+            if not admin_row:
+                db.execute(
+                    "INSERT INTO admins (email, password_hash, created_at) VALUES (?, ?, ?)",
+                    (ADMIN_EMAIL_DEFAULT, hashed, now_time),
+                )
+                db.commit()
+                print("[setup] Initialized admin account from environment")
+        except Exception as e:
+            print("[setup] Admin check notice:", e)
 
     _db_initialized = True
 
@@ -699,7 +701,7 @@ def login():
         admin = db.execute("SELECT * FROM admins WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
         if admin and check_password_hash(admin["password_hash"], password):
             verified_email = admin["email"].strip().lower()
-        elif not admin and email == ADMIN_EMAIL_DEFAULT and password == ADMIN_PASSWORD_DEFAULT:
+        elif not admin and ADMIN_EMAIL_DEFAULT and ADMIN_PASSWORD_DEFAULT and email == ADMIN_EMAIL_DEFAULT and password == ADMIN_PASSWORD_DEFAULT:
             verified_email = ADMIN_EMAIL_DEFAULT
         else:
             record_attempt(ip, success=False)

@@ -1647,7 +1647,7 @@ function renderAdminDashboard() {
             <div class="dash-item-title"><span class="dash-rank-num">#${idx + 1}</span> ${escapeHtml(p.title)}</div>
             <div class="dash-item-meta">${escapeHtml(p.subject)} &bull; ${escapeHtml(p.branch || "CSE")} Sem ${p.semester}</div>
           </div>
-          <span class="admin-dl-chip">${p.downloads || 0} dl</span>
+          <span class="admin-dl-chip">${p.downloads || 0} DL</span>
         </div>
       `).join("");
     }
@@ -2951,6 +2951,11 @@ function bindEvents() {
         else if (payload.email) state.adminEmail = payload.email;
         closeModal("loginModal");
         loginForm.reset();
+        const lp = el("loginPassword");
+        const lpBtn = el("loginPasswordToggleBtn");
+        if (lp && lp.type !== "password") {
+          window.togglePasswordVisibility("loginPassword", lpBtn);
+        }
         updateAdminUI();
         showToast("Signed in as Administrator.", "success");
         await Promise.all([fetchPendingSubmissions(), fetchAdminOverview()]);
@@ -3072,13 +3077,22 @@ function bindEvents() {
     const isPass = inp.type === "password";
     inp.type = isPass ? "text" : "password";
     if (btnEl) {
+      btnEl.setAttribute("aria-pressed", String(isPass));
+      btnEl.setAttribute("aria-label", isPass ? "Hide password" : "Show password");
       btnEl.innerHTML = isPass ? `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>
       ` : `
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
       `;
     }
   };
+
+  const loginPasswordToggleBtn = el("loginPasswordToggleBtn");
+  if (loginPasswordToggleBtn) {
+    loginPasswordToggleBtn.addEventListener("click", () => {
+      window.togglePasswordVisibility("loginPassword", loginPasswordToggleBtn);
+    });
+  }
 
   // Admin Quick Password Reset Email (Security Tab)
   const adminSendResetBtn = el("adminSendResetBtn");

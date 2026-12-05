@@ -13,7 +13,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=38" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=40" />
 </head>
 
 <body>
@@ -1123,7 +1123,12 @@
         <label for="loginEmail">Admin Email</label>
         <input type="email" id="loginEmail" required autocomplete="username" placeholder="admin@college.edu" />
         <label for="loginPassword">Password</label>
-        <input type="password" id="loginPassword" required autocomplete="current-password" placeholder="••••••••" />
+        <div class="input-with-icon input-with-eye-only">
+          <input type="password" id="loginPassword" required autocomplete="current-password" placeholder="••••••••" />
+          <button type="button" id="loginPasswordToggleBtn" class="btn-toggle-eye" title="Show/Hide Password" aria-label="Show password" aria-pressed="false">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+          </button>
+        </div>
         <div class="admin-login-meta-row">
           <span class="admin-login-fb-badge">
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -1296,7 +1301,7 @@
   </script>
 
   <!-- Main JavaScript -->
-  <script src="{{ url_for('static', filename='script.js') }}?v=37"></script>
+  <script src="{{ url_for('static', filename='script.js') }}?v=39"></script>
 </body>
 
 </html>

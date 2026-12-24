@@ -404,6 +404,11 @@ const state = {
   feedbackRequests: [],
   adminOverview: null,
   trafficStats: null,
+  trafficMetric: "visitors",
+  typeBreakdown: [],
+  semesterBreakdown: [],
+  recentUploads: [],
+  recentRequests: [],
   systemHealth: null,
   recentAttempts: [],
   selectedPendingIds: new Set(),
@@ -650,18 +655,35 @@ async function fetchAllPapers() {
   }
 }
 
+const EXCLUDED_CONTRIBUTORS = new Set([
+  "",
+  "anonymous",
+  "campus community",
+  "admin",
+  "administrator",
+  "quantum admin",
+  "system",
+  "official",
+]);
+
+function isHallOfFameEligible(p) {
+  if (!p || Number(p.uploaded_by_admin || 0) === 1) return false;
+  const name = (p.contributor_name || "").trim().toLowerCase();
+  return !EXCLUDED_CONTRIBUTORS.has(name);
+}
+
 function updateStats() {
   const totalPapers = state.allPapers.length;
   const activeBranches = new Set(state.allPapers.map((p) => (p.branch || "").toUpperCase())).size;
   const uniqueContributors = new Set(
     state.allPapers
+      .filter(isHallOfFameEligible)
       .map((p) => (p.contributor_name || "").trim().toLowerCase())
-      .filter((n) => n && n !== "anonymous" && n !== "campus community")
   ).size;
 
   if (el("statPapers")) el("statPapers").textContent = totalPapers;
   if (el("statBranches")) el("statBranches").textContent = DEPARTMENTS.length;
-  if (el("statContributors")) el("statContributors").textContent = Math.max(uniqueContributors, 1);
+  if (el("statContributors")) el("statContributors").textContent = uniqueContributors;
 
   // Update dynamic footer timestamp
   const tsEl = el("lastUpdatedTimestamp");
@@ -1126,6 +1148,11 @@ function createPaperRow(p) {
   row.className = "paper-item-row";
   const typeBadge = TYPE_SHORT[p.type] || p.type.toUpperCase();
 
+  const isAdminUpload = Number(p.uploaded_by_admin || 0) === 1 || (p.contributor_name || "").trim().toLowerCase() === "admin";
+  const contributorMetaHtml = isAdminUpload
+    ? `<span class="paper-contributor-tag">&bull; Official Archive</span>`
+    : `<span class="paper-contributor-tag">&bull; Shared by <strong>${escapeHtml(p.contributor_name)}</strong></span>`;
+
   row.innerHTML = `
     <div class="paper-item-main">
       <span class="paper-file-tag ${p.fileClass}">${p.fileType}</span>
@@ -1135,7 +1162,7 @@ function createPaperRow(p) {
           <span>${escapeHtml(p.subject)}</span>
           ${p.code ? `<span>&bull; ${escapeHtml(p.code)}</span>` : ""}
           <span>&bull; Sem ${p.semester}</span>
-          <span class="paper-contributor-tag">&bull; Shared by <strong>${escapeHtml(p.contributor_name)}</strong></span>
+          ${contributorMetaHtml}
         </div>
       </div>
     </div>
@@ -1326,6 +1353,36 @@ async function checkSession() {
   }
 }
 
+function syncUploadModalMode() {
+  const banner = el("adminDirectPublishBanner");
+  const contribWrap = el("contributorFieldsWrap");
+  const contribInput = el("uploadContributorName");
+  const contactInput = el("uploadContributorContact");
+  const titleEl = el("uploadModalTitle");
+  const subtitleEl = el("uploadModalSubtitle");
+  const submitBtn = el("uploadSubmitBtn");
+
+  if (state.isAdmin) {
+    if (banner) banner.classList.remove("hidden");
+    if (contribWrap) contribWrap.classList.add("hidden");
+    if (contribInput) {
+      contribInput.required = false;
+      contribInput.value = "";
+    }
+    if (contactInput) contactInput.value = "";
+    if (titleEl) titleEl.textContent = "Direct Publish (Admin)";
+    if (subtitleEl) subtitleEl.textContent = "Publishes live immediately and stays out of Hall of Fame.";
+    if (submitBtn) submitBtn.textContent = "Publish Live as Admin";
+  } else {
+    if (banner) banner.classList.add("hidden");
+    if (contribWrap) contribWrap.classList.remove("hidden");
+    if (contribInput) contribInput.required = true;
+    if (titleEl) titleEl.textContent = "Contribute Resource";
+    if (subtitleEl) subtitleEl.textContent = "Share question papers, notes, or lab manuals with your campus batch";
+    if (submitBtn) submitBtn.textContent = "Publish to Vault 🚀";
+  }
+}
+
 function updateAdminUI() {
   if (el("adminPill")) el("adminPill").classList.toggle("hidden", !state.isAdmin);
   if (el("adminBtn")) {
@@ -1335,6 +1392,7 @@ function updateAdminUI() {
   if (el("adminDisplayEmail")) el("adminDisplayEmail").textContent = email;
   if (el("adminAvatarInitials")) el("adminAvatarInitials").textContent = getInitials(email);
   if (el("accountAdminEmail")) el("accountAdminEmail").textContent = email;
+  syncUploadModalMode();
   updatePendingBadge();
   renderFolderDirectory();
 }
@@ -1534,17 +1592,69 @@ async function openModerationPanel() {
 function updateAdminKPIs() {
   const stats = state.adminOverview || {};
   const approvedCount = typeof stats.approved_count === "number" ? stats.approved_count : state.allPapers.length;
-  const pendingCount = state.pendingPapers.length || stats.pending_count || 0;
-  const requestsCount = state.feedbackRequests.length || stats.requests_count || 0;
+  const pendingCount = Array.isArray(state.pendingPapers) ? state.pendingPapers.length : (stats.pending_count || 0);
+  const requestsCount = Array.isArray(state.feedbackRequests) ? state.feedbackRequests.length : (stats.requests_count || 0);
   const totalDownloads = typeof stats.total_downloads === "number"
     ? stats.total_downloads
     : state.allPapers.reduce((acc, p) => acc + (p.downloads || 0), 0);
+  const adminUploads = typeof stats.admin_uploads_count === "number"
+    ? stats.admin_uploads_count
+    : state.allPapers.filter((p) => Number(p.uploaded_by_admin || 0) === 1).length;
+  const studentUploads = typeof stats.student_uploads_count === "number"
+    ? stats.student_uploads_count
+    : Math.max(0, approvedCount - adminUploads);
+  const uniqueSubjects = typeof stats.unique_subjects === "number"
+    ? stats.unique_subjects
+    : new Set(state.allPapers.map((p) => (p.subject || "").trim().toLowerCase()).filter(Boolean)).size;
+  const activeBranches = typeof stats.active_branches === "number"
+    ? stats.active_branches
+    : new Set(state.allPapers.map((p) => (p.branch || "").trim().toUpperCase()).filter(Boolean)).size;
+  const cloudCount = typeof stats.cloudinary_count === "number"
+    ? stats.cloudinary_count
+    : state.allPapers.filter((p) => /^https?:\/\//i.test(p.filename || "")).length;
+  const localCount = typeof stats.local_count === "number"
+    ? stats.local_count
+    : Math.max(0, state.allPapers.length - cloudCount);
+  const dmcaCount = typeof stats.dmca_count === "number"
+    ? stats.dmca_count
+    : state.feedbackRequests.filter((r) => r.category === "dmca_takedown").length;
+  const avgDownloads = approvedCount > 0 ? (totalDownloads / approvedCount).toFixed(1) : "0";
 
   if (el("kpiPendingValue")) el("kpiPendingValue").textContent = pendingCount;
   if (el("kpiApprovedValue")) el("kpiApprovedValue").textContent = approvedCount;
+  if (el("kpiSubjectsSub")) el("kpiSubjectsSub").textContent = `${uniqueSubjects} subjects indexed`;
   if (el("kpiDownloadsValue")) el("kpiDownloadsValue").textContent = totalDownloads.toLocaleString("en-IN");
+  if (el("kpiAvgDownloadsSub")) el("kpiAvgDownloadsSub").textContent = `${avgDownloads} avg / resource`;
+  if (el("kpiSourceSplitValue")) el("kpiSourceSplitValue").textContent = `${adminUploads} / ${studentUploads}`;
   if (el("kpiRequestsValue")) el("kpiRequestsValue").textContent = requestsCount;
+  if (el("kpiDmcaSub")) el("kpiDmcaSub").textContent = dmcaCount > 0 ? `${dmcaCount} DMCA urgent` : "0 DMCA urgent";
+  if (el("kpiBranchesValue")) el("kpiBranchesValue").textContent = activeBranches;
+  if (el("kpiStorageSplitSub")) el("kpiStorageSplitSub").textContent = `${cloudCount} cloud · ${localCount} local`;
   if (el("adminLibraryCount")) el("adminLibraryCount").textContent = state.allPapers.length;
+  if (el("adminPendingCount")) {
+    el("adminPendingCount").textContent = pendingCount;
+    el("adminPendingCount").classList.toggle("has-count", pendingCount > 0);
+  }
+  if (el("adminRequestsCount")) {
+    el("adminRequestsCount").textContent = requestsCount;
+    el("adminRequestsCount").classList.toggle("has-count", requestsCount > 0);
+  }
+
+  // Update Quick Strip Status Summary
+  const summaryEl = el("dashStatusSummary");
+  if (summaryEl) {
+    const pills = [];
+    if (dmcaCount > 0) {
+      pills.push(`<span class="dash-summary-pill is-danger"><span class="dash-dot-danger"></span> ${dmcaCount} DMCA notice${dmcaCount === 1 ? "" : "s"} need attention</span>`);
+    }
+    if (pendingCount > 0) {
+      pills.push(`<span class="dash-summary-pill is-warn"><span class="dash-dot-warn"></span> ${pendingCount} submission${pendingCount === 1 ? "" : "s"} pending review</span>`);
+    }
+    if (dmcaCount === 0 && pendingCount === 0) {
+      pills.push(`<span class="dash-summary-pill is-ok"><span class="dash-ok-dot"></span> All clear &mdash; queue empty &amp; zero DMCA alerts</span>`);
+    }
+    summaryEl.innerHTML = pills.join("");
+  }
 }
 
 async function fetchAdminOverview() {
@@ -1552,6 +1662,10 @@ async function fetchAdminOverview() {
     const data = await api("/api/admin/overview");
     state.adminOverview = data.stats || null;
     state.trafficStats = data.traffic || null;
+    state.typeBreakdown = Array.isArray(data.type_breakdown) ? data.type_breakdown : [];
+    state.semesterBreakdown = Array.isArray(data.semester_breakdown) ? data.semester_breakdown : [];
+    state.recentUploads = Array.isArray(data.recent_uploads) ? data.recent_uploads : [];
+    state.recentRequests = Array.isArray(data.recent_requests) ? data.recent_requests : [];
     state.systemHealth = data.system_health || null;
     state.recentAttempts = data.recent_attempts || [];
     updateAdminKPIs();
@@ -1565,11 +1679,25 @@ async function fetchAdminOverview() {
 
 function renderAdminTraffic() {
   const t = state.trafficStats || {};
+  const metric = state.trafficMetric === "views" ? "views" : "visitors";
   if (el("trafficActiveNow")) el("trafficActiveNow").textContent = (t.active_now || 0).toLocaleString("en-IN");
   if (el("trafficTodayVisitors")) el("trafficTodayVisitors").textContent = (t.today_visitors || 0).toLocaleString("en-IN");
   if (el("trafficTodayViews")) el("trafficTodayViews").textContent = (t.today_views || 0).toLocaleString("en-IN");
   if (el("trafficTotalVisitors")) el("trafficTotalVisitors").textContent = (t.total_visitors || 0).toLocaleString("en-IN");
   if (el("trafficTotalViews")) el("trafficTotalViews").textContent = (t.total_views || 0).toLocaleString("en-IN");
+  if (el("trafficMetaSummary")) {
+    const avg = typeof t.avg_views_per_visitor === "number" ? t.avg_views_per_visitor.toFixed(1) : "0.0";
+    el("trafficMetaSummary").textContent = `${avg} avg views/visitor`;
+  }
+  if (el("trafficPeakSub")) {
+    el("trafficPeakSub").textContent = t.peak_day && t.peak_visitors > 0
+      ? `Peak: ${t.peak_day.slice(5)} (${t.peak_visitors})`
+      : "Peak: —";
+  }
+
+  document.querySelectorAll("[data-traffic-metric]").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.trafficMetric === metric);
+  });
 
   const chartEl = el("trafficSevenDayChart");
   if (!chartEl) return;
@@ -1578,15 +1706,18 @@ function renderAdminTraffic() {
     chartEl.innerHTML = `<div class="admin-audit-empty">Traffic data will appear as visitors browse.</div>`;
     return;
   }
-  const maxVal = Math.max(...series.map((d) => d.visitors || 0), 1);
+  const maxVal = Math.max(...series.map((d) => Number(d[metric] || 0)), 1);
+  const hasAny = series.some((d) => Number(d[metric] || 0) > 0);
   chartEl.innerHTML = series.map((d) => {
-    const pct = d.visitors > 0 ? Math.max(12, Math.round((d.visitors / maxVal) * 100)) : 4;
+    const val = Number(d[metric] || 0);
+    const pct = val > 0 ? Math.max(10, Math.round((val / maxVal) * 100)) : 4;
+    const isPeak = hasAny && val === maxVal;
     const label = d.day ? d.day.slice(5) : "";
     return `
-      <div class="traffic-bar-col" title="${escapeHtml(d.day)}: ${d.visitors} visitors, ${d.views} views">
-        <span class="traffic-bar-val">${d.visitors}</span>
+      <div class="traffic-bar-col${isPeak ? " is-peak" : ""}" title="${escapeHtml(d.day)}: ${d.visitors || 0} visitors, ${d.views || 0} views">
+        <span class="traffic-bar-val">${val}</span>
         <div class="traffic-bar-track">
-          <div class="traffic-bar-fill${d.visitors > 0 ? " has-hits" : ""}" style="height:${pct}%"></div>
+          <div class="traffic-bar-fill${val > 0 ? " has-hits" : ""}" style="height:${pct}%"></div>
         </div>
         <span class="traffic-bar-day">${escapeHtml(label)}</span>
       </div>
@@ -1594,10 +1725,110 @@ function renderAdminTraffic() {
   }).join("");
 }
 
+function formatShortTime(iso) {
+  if (!iso) return "Recent";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "Recent";
+  return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+}
+
 function renderAdminDashboard() {
   renderAdminTraffic();
 
-  // 1. Pending Queue Snapshot
+  // 1. Resource Category Breakdown
+  const catEl = el("dashCategoryBreakdown");
+  if (catEl) {
+    let cats = state.typeBreakdown;
+    if (!cats || cats.length === 0) {
+      const m = new Map();
+      state.allPapers.forEach((p) => {
+        const k = (p.type || "pyq").toLowerCase();
+        m.set(k, (m.get(k) || 0) + 1);
+      });
+      cats = Array.from(m.entries())
+        .map(([k, cnt]) => ({ type: k, label: TYPE_SHORT[k] || k.toUpperCase(), count: cnt }))
+        .sort((a, b) => b.count - a.count);
+    }
+    const maxCat = cats.length > 0 ? cats[0].count : 1;
+    const totalAll = state.allPapers.length || cats.reduce((s, c) => s + c.count, 0) || 1;
+    if (cats.length === 0) {
+      catEl.innerHTML = `<div class="admin-audit-empty">No resources published yet.</div>`;
+    } else {
+      catEl.innerHTML = cats.map((c) => {
+        const pct = Math.max(6, Math.round((c.count / maxCat) * 100));
+        const share = Math.round((c.count / totalAll) * 100);
+        const label = TYPE_SHORT[c.type] || c.label || c.type.toUpperCase();
+        return `
+          <div class="dash-bar-row">
+            <div class="dash-bar-label">
+              <span>${escapeHtml(label)}</span>
+              <strong>${c.count} <span class="dash-bar-share">&middot; ${share}%</span></strong>
+            </div>
+            <div class="dash-bar-track"><div class="dash-bar-fill dash-bar-indigo" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  // 2. Semester Coverage Chart (Sem 1-10)
+  const semEl = el("dashSemesterChart");
+  if (semEl) {
+    let sems = state.semesterBreakdown;
+    if (!sems || sems.length === 0) {
+      const sm = new Map();
+      state.allPapers.forEach((p) => {
+        const n = Number(p.semester || 0);
+        if (n >= 1 && n <= 10) sm.set(n, (sm.get(n) || 0) + 1);
+      });
+      sems = Array.from({ length: 10 }, (_, i) => ({ semester: i + 1, count: sm.get(i + 1) || 0 }));
+    }
+    const maxSem = Math.max(...sems.map((x) => x.count), 1);
+    semEl.innerHTML = sems.map((s) => {
+      const pct = s.count > 0 ? Math.max(10, Math.round((s.count / maxSem) * 100)) : 3;
+      return `
+        <div class="sem-bar-col${s.count === 0 ? " is-empty" : ""}" title="Semester ${s.semester}: ${s.count} resources">
+          <span class="sem-bar-val">${s.count}</span>
+          <div class="sem-bar-track">
+            <div class="sem-bar-fill${s.count > 0 ? " has-items" : ""}" style="height:${pct}%"></div>
+          </div>
+          <span class="sem-bar-lbl">S${s.semester}</span>
+        </div>
+      `;
+    }).join("");
+  }
+
+  // 3. Archive Coverage by Branch (ALL branches with papers)
+  const branchEl = el("dashBranchBreakdown");
+  if (branchEl) {
+    const counts = new Map();
+    state.allPapers.forEach((p) => {
+      const key = (p.branch || "CSE").trim().toUpperCase();
+      counts.set(key, (counts.get(key) || 0) + 1);
+    });
+    const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+    const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
+    const totalPapersCount = state.allPapers.length || 1;
+    if (sorted.length === 0) {
+      branchEl.innerHTML = `<div class="admin-audit-empty">No branch data available yet.</div>`;
+    } else {
+      branchEl.innerHTML = sorted.map(([branch, cnt]) => {
+        const pct = Math.max(6, Math.round((cnt / maxCount) * 100));
+        const share = Math.round((cnt / totalPapersCount) * 100);
+        return `
+          <div class="dash-bar-row">
+            <div class="dash-bar-label">
+              <span>${escapeHtml(branch)}</span>
+              <strong>${cnt} <span class="dash-bar-share">&middot; ${share}%</span></strong>
+            </div>
+            <div class="dash-bar-track"><div class="dash-bar-fill" style="width:${pct}%"></div></div>
+          </div>
+        `;
+      }).join("");
+    }
+  }
+
+  // 4. Pending Queue Snapshot (up to 5)
   const snapEl = el("dashPendingSnapshot");
   if (snapEl) {
     if (state.pendingPapers.length === 0) {
@@ -1608,7 +1839,7 @@ function renderAdminDashboard() {
         </div>
       `;
     } else {
-      snapEl.innerHTML = state.pendingPapers.slice(0, 3).map((p) => {
+      snapEl.innerHTML = state.pendingPapers.slice(0, 5).map((p) => {
         const typeLabel = TYPE_SHORT[p.type] || (p.type || "PYQ").toUpperCase();
         return `
           <div class="dash-item-row">
@@ -1632,12 +1863,80 @@ function renderAdminDashboard() {
     }
   }
 
-  // 2. Top Downloaded Resources
+  // 5. Latest Uploads Activity (Admin & Student)
+  const recentUpEl = el("dashRecentUploads");
+  if (recentUpEl) {
+    const recList = state.recentUploads.length > 0 ? state.recentUploads : state.allPapers.slice(0, 6);
+    if (recList.length === 0) {
+      recentUpEl.innerHTML = `<div class="admin-audit-empty">No uploads recorded yet.</div>`;
+    } else {
+      recentUpEl.innerHTML = recList.slice(0, 6).map((p) => {
+        const isAdm = Number(p.uploaded_by_admin || 0) === 1 || (p.contributor_name || "").trim().toLowerCase() === "admin";
+        const srcBadge = isAdm
+          ? `<span class="dash-src-badge is-admin">Admin</span>`
+          : `<span class="dash-src-badge is-student">Student</span>`;
+        const typeLabel = TYPE_SHORT[p.type] || (p.type || "PYQ").toUpperCase();
+        return `
+          <div class="dash-item-row">
+            <div class="dash-item-main">
+              <div class="dash-item-title">${srcBadge} ${escapeHtml(p.title)}</div>
+              <div class="dash-item-meta">${escapeHtml(p.branch || "CSE")} &bull; Sem ${p.semester} &bull; ${escapeHtml(typeLabel)} &bull; ${escapeHtml(formatShortTime(p.uploaded_at))}</div>
+            </div>
+            <div class="dash-item-actions">
+              <span class="admin-dl-chip">${p.downloads || 0} DL</span>
+              <button type="button" class="btn-pending-edit" data-rec-edit="${p.id}">Edit</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+      recentUpEl.querySelectorAll("[data-rec-edit]").forEach((btn) => {
+        btn.addEventListener("click", () => openEditModal(btn.dataset.recEdit));
+      });
+    }
+  }
+
+  // 6. Requests & DMCA Inbox Preview
+  const reqEl = el("dashRecentRequests");
+  if (reqEl) {
+    const reqList = state.recentRequests.length > 0 ? state.recentRequests : state.feedbackRequests.slice(0, 5);
+    if (reqList.length === 0) {
+      reqEl.innerHTML = `
+        <div class="dash-empty-ok">
+          <span class="dash-ok-dot"></span>
+          <span>No open requests or DMCA notices.</span>
+        </div>
+      `;
+    } else {
+      reqEl.innerHTML = reqList.slice(0, 5).map((r) => {
+        const isDmca = r.category === "dmca_takedown";
+        const badgeLabel = isDmca ? "DMCA" : (r.category || "REQUEST").replace(/_/g, " ").toUpperCase();
+        return `
+          <div class="dash-item-row">
+            <div class="dash-item-main">
+              <div class="dash-item-title">
+                <span class="dash-src-badge ${isDmca ? "is-dmca" : "is-req"}">${escapeHtml(badgeLabel)}</span>
+                ${escapeHtml(r.subject || "Resource Inquiry")}
+              </div>
+              <div class="dash-item-meta">From ${escapeHtml(r.name || "Anonymous")}${r.branch ? ` &bull; ${escapeHtml(r.branch)}` : ""} &bull; ${escapeHtml(formatShortTime(r.created_at))}</div>
+            </div>
+            <div class="dash-item-actions">
+              <button type="button" class="btn-dash-link" data-dash-open-req="1">Review</button>
+            </div>
+          </div>
+        `;
+      }).join("");
+      reqEl.querySelectorAll("[data-dash-open-req]").forEach((btn) => {
+        btn.addEventListener("click", () => switchAdminTab("requests"));
+      });
+    }
+  }
+
+  // 7. Top Downloaded Resources
   const topEl = el("dashTopDownloads");
   if (topEl) {
     const topPapers = [...state.allPapers]
       .sort((a, b) => (b.downloads || 0) - (a.downloads || 0))
-      .slice(0, 4);
+      .slice(0, 5);
     if (topPapers.length === 0) {
       topEl.innerHTML = `<div class="admin-audit-empty">No published resources yet.</div>`;
     } else {
@@ -1653,49 +1952,43 @@ function renderAdminDashboard() {
     }
   }
 
-  // 3. Archive Coverage by Branch
-  const branchEl = el("dashBranchBreakdown");
-  if (branchEl) {
-    const counts = new Map();
-    state.allPapers.forEach((p) => {
-      const key = (p.branch || "CSE").trim().toUpperCase();
-      counts.set(key, (counts.get(key) || 0) + 1);
-    });
-    const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]).slice(0, 6);
-    const maxCount = sorted.length > 0 ? sorted[0][1] : 1;
-    if (sorted.length === 0) {
-      branchEl.innerHTML = `<div class="admin-audit-empty">No branch data available yet.</div>`;
+  // 8. Recent Security & Login Audit Preview
+  const auditEl = el("dashRecentAudit");
+  if (auditEl) {
+    const attempts = (state.recentAttempts || []).slice(0, 6);
+    if (attempts.length === 0) {
+      auditEl.innerHTML = `<div class="admin-audit-empty">No recent sign-in activity recorded.</div>`;
     } else {
-      branchEl.innerHTML = sorted.map(([branch, cnt]) => {
-        const pct = Math.max(8, Math.round((cnt / maxCount) * 100));
+      auditEl.innerHTML = attempts.map((a) => {
+        const ok = Boolean(a.success);
         return `
-          <div class="dash-bar-row">
-            <div class="dash-bar-label">
-              <span>${escapeHtml(branch)}</span>
-              <strong>${cnt} ${cnt === 1 ? "file" : "files"}</strong>
+          <div class="admin-audit-row">
+            <div class="audit-row-left">
+              <span class="audit-status-pill ${ok ? "audit-ok" : "audit-fail"}">${ok ? "SUCCESS" : "BLOCKED"}</span>
+              <span class="audit-ip-text">${escapeHtml(a.ip || "Unknown IP")}</span>
             </div>
-            <div class="dash-bar-track"><div class="dash-bar-fill" style="width:${pct}%"></div></div>
+            <span class="audit-time-text">${escapeHtml(formatShortTime(a.attempted_at))}</span>
           </div>
         `;
       }).join("");
     }
   }
 
-  // 4. Top Contributors & System Health
+  // 9. Top Contributors (Hall of Fame Preview) & System Health
   const contribEl = el("dashTopContributors");
   if (contribEl) {
     const map = new Map();
     state.allPapers.forEach((p) => {
+      if (!isHallOfFameEligible(p)) return;
       const name = (p.contributor_name || "").trim();
-      if (!name || name.toLowerCase() === "anonymous" || name.toLowerCase() === "campus community") return;
       map.set(name, (map.get(name) || 0) + 1);
     });
-    const topContribs = Array.from(map.entries()).sort((a, b) => b[1] - a[1]).slice(0, 3);
+    const topContribs = Array.from(map.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
     contribEl.innerHTML = topContribs.length === 0
-      ? `<span class="dash-contrib-empty">No named contributors yet.</span>`
+      ? `<span class="dash-contrib-empty">Hall of Fame is empty — only student uploads appear here.</span>`
       : topContribs.map(([name, cnt], idx) => `
           <div class="dash-contrib-chip">
-            <span class="dash-contrib-rank">${["🥇", "🥈", "🥉"][idx]}</span>
+            <span class="dash-contrib-rank">${idx < 3 ? ["🥇", "🥈", "🥉"][idx] : `#${idx + 1}`}</span>
             <span class="dash-contrib-name">${escapeHtml(name)}</span>
             <span class="dash-contrib-cnt">${cnt}</span>
           </div>
@@ -1704,10 +1997,14 @@ function renderAdminDashboard() {
 
   const healthEl = el("dashSystemHealth");
   if (healthEl && state.systemHealth) {
+    const totalAdmins = state.adminOverview ? (state.adminOverview.total_admins || 1) : 1;
     healthEl.innerHTML = `
       <div class="health-pill"><span class="health-dot"></span> DB: <strong>${escapeHtml(state.systemHealth.database)}</strong></div>
       <div class="health-pill"><span class="health-dot"></span> Storage: <strong>${escapeHtml(state.systemHealth.storage)}</strong></div>
       <div class="health-pill"><span class="health-dot"></span> Auth: <strong>${escapeHtml(state.systemHealth.auth)}</strong></div>
+      <div class="health-pill"><span class="health-dot"></span> Admins: <strong>${totalAdmins}</strong></div>
+      <div class="health-pill"><span class="health-dot"></span> Cache TTL: <strong>${escapeHtml(state.systemHealth.cache_ttl || "45s")}</strong></div>
+      <div class="health-pill"><span class="health-dot"></span> Status: <strong>Online</strong></div>
     `;
   }
 }
@@ -2200,24 +2497,24 @@ function switchAdminTab(tab) {
   state.activeAdminTab = tab;
   const meta = {
     dashboard: {
-      title: "Executive Overview",
-      sub: "Real-time moderation queue health, archive analytics, and system telemetry.",
+      title: "Overview",
+      sub: "Live archive metrics, visitor analytics, and moderation health.",
     },
     pending: {
-      title: "Pending Moderation Queue",
-      sub: "Inspect, edit, and verify student-contributed academic resources before publishing.",
+      title: "Pending Queue",
+      sub: "Inspect, edit, and verify student submissions before publishing.",
     },
     library: {
-      title: "Published Vault Library",
-      sub: "Search, audit, edit metadata, or remove live resources across all branches.",
+      title: "Manage Library",
+      sub: "Search, update metadata, or remove published academic resources.",
     },
     requests: {
-      title: "Student Requests & DMCA Desk",
-      sub: "Prioritize copyright takedown notices, missing paper requests, and bug reports.",
+      title: "Requests & DMCA",
+      sub: "Review missing paper requests, bug reports, and takedown notices.",
     },
     account: {
-      title: "Security, Credentials & Audit",
-      sub: "Manage administrator credentials, password recovery, and review authentication telemetry.",
+      title: "Security & Audit",
+      sub: "Manage admin credentials, password recovery, and sign-in activity.",
     },
   };
   if (meta[tab]) {
@@ -2332,6 +2629,7 @@ function renderContributorsList(list) {
 // Contextual Upload Opener
 // ---------------------------------------------------------------------
 window.openUploadForContext = function(branchCode, semesterNum, subject, typeKey) {
+  syncUploadModalMode();
   if (branchCode && el("uploadBranch")) el("uploadBranch").value = branchCode;
   if (semesterNum && el("uploadSemester")) el("uploadSemester").value = semesterNum;
   if (subject && el("uploadSubject")) el("uploadSubject").value = subject;
@@ -2392,19 +2690,7 @@ function bindEvents() {
 
   // Modal open handlers
   const openUploadModal = () => {
-    if (state.folderBranch && el("uploadBranch")) {
-      el("uploadBranch").value = state.folderBranch.code || state.folderBranch.name;
-    }
-    if (state.folderSem && el("uploadSemester")) {
-      el("uploadSemester").value = state.folderSem;
-    }
-    if (state.folderSubject && el("uploadSubject")) {
-      el("uploadSubject").value = state.folderSubject;
-    }
-    if (state.folderCategoryKey && state.folderCategoryKey !== "all" && el("uploadType")) {
-      el("uploadType").value = state.folderCategoryKey;
-    }
-    openModal("uploadModal");
+    window.openUploadModal();
   };
 
   const openUploadBtn = el("openUploadBtn");
@@ -2451,6 +2737,47 @@ function bindEvents() {
     adminQuickPublishBtn.addEventListener("click", () => {
       closeModal("moderationModal");
       openUploadModal();
+    });
+  }
+
+  const dashQuickPublishBtn = el("dashQuickPublishBtn");
+  if (dashQuickPublishBtn) {
+    dashQuickPublishBtn.addEventListener("click", () => {
+      closeModal("moderationModal");
+      openUploadModal();
+    });
+  }
+
+  const dashSyncNowBtn = el("dashSyncNowBtn");
+  if (dashSyncNowBtn) {
+    dashSyncNowBtn.addEventListener("click", () => {
+      if (el("adminRefreshAllBtn")) el("adminRefreshAllBtn").click();
+    });
+  }
+
+  document.querySelectorAll("[data-traffic-metric]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.trafficMetric = btn.dataset.trafficMetric === "views" ? "views" : "visitors";
+      renderAdminTraffic();
+    });
+  });
+
+  const adminCleanHallBtn = el("adminCleanHallBtn");
+  if (adminCleanHallBtn) {
+    adminCleanHallBtn.addEventListener("click", async () => {
+      if (!confirm("Clean all existing entries from Hall of Fame? All papers will stay live, only leaderboard credit will be cleared.")) {
+        return;
+      }
+      adminCleanHallBtn.disabled = true;
+      try {
+        const res = await api("/api/admin/clean-hall-of-fame", { method: "POST" });
+        showToast(res.message || "Hall of Fame cleaned.", "success");
+        await Promise.all([fetchAllPapers(), fetchAdminOverview()]);
+      } catch (err) {
+        showToast("Cleanup failed: " + err.message, "error");
+      } finally {
+        adminCleanHallBtn.disabled = false;
+      }
     });
   }
 
@@ -2595,6 +2922,26 @@ function bindEvents() {
       const errorEl = el("uploadError");
       if (errorEl) errorEl.classList.add("hidden");
 
+      const contributorNameVal = state.isAdmin ? "Admin" : (el("uploadContributorName").value || "").trim();
+      const contributorContactVal = state.isAdmin ? "" : (el("uploadContributorContact").value || "").trim();
+      const titleVal = (el("uploadTitle").value || "").trim();
+      const subjectVal = (el("uploadSubject").value || "").trim();
+
+      if (!state.isAdmin && !contributorNameVal) {
+        if (errorEl) {
+          errorEl.textContent = "Please enter your contributor name.";
+          errorEl.classList.remove("hidden");
+        }
+        return;
+      }
+      if (!titleVal || !subjectVal) {
+        if (errorEl) {
+          errorEl.textContent = "Title and Subject are required.";
+          errorEl.classList.remove("hidden");
+        }
+        return;
+      }
+
       const fileInput = el("uploadFile");
       const file = fileInput && fileInput.files ? fileInput.files[0] : null;
       if (!file) {
@@ -2657,12 +3004,12 @@ function bindEvents() {
           // Direct upload succeeded -> Send lightweight JSON to Vercel (zero timeout, zero 4.5MB limit!)
           submitBtn.textContent = "Publishing to Hub...";
           const jsonBody = {
-            contributor_name: el("uploadContributorName").value.trim(),
-            contributor_contact: el("uploadContributorContact").value.trim(),
-            title: el("uploadTitle").value.trim(),
+            contributor_name: contributorNameVal,
+            contributor_contact: contributorContactVal,
+            title: titleVal,
             branch: el("uploadBranch").value,
             semester: el("uploadSemester").value,
-            subject: el("uploadSubject").value.trim(),
+            subject: subjectVal,
             code: el("uploadCode").value.trim(),
             type: el("uploadType").value,
             file_url: directFileUrl,
@@ -2681,12 +3028,12 @@ function bindEvents() {
           }
           submitBtn.textContent = "Uploading Resource...";
           const formData = new FormData();
-          formData.append("contributor_name", el("uploadContributorName").value.trim());
-          formData.append("contributor_contact", el("uploadContributorContact").value.trim());
-          formData.append("title", el("uploadTitle").value.trim());
+          formData.append("contributor_name", contributorNameVal);
+          formData.append("contributor_contact", contributorContactVal);
+          formData.append("title", titleVal);
           formData.append("branch", el("uploadBranch").value);
           formData.append("semester", el("uploadSemester").value);
-          formData.append("subject", el("uploadSubject").value.trim());
+          formData.append("subject", subjectVal);
           formData.append("code", el("uploadCode").value.trim());
           formData.append("type", el("uploadType").value);
           formData.append("file", file);
@@ -2723,7 +3070,7 @@ function bindEvents() {
         if (data.status === "pending") {
           showToast(data.message || "Submitted for moderation! Thanks for contributing.", "success");
         } else {
-          showToast("Resource published to the hub!", "success");
+          showToast(data.message || "Resource published directly as Admin!", "success");
         }
         await reloadData();
       } catch (err) {
@@ -3212,6 +3559,7 @@ window.closeModal = function(id) {
 };
 
 window.openUploadModal = function() {
+  syncUploadModalMode();
   if (state.folderBranch && el("uploadBranch")) {
     el("uploadBranch").value = state.folderBranch.code || state.folderBranch.name;
   }

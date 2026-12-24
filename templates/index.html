@@ -13,7 +13,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=40" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=43" />
 </head>
 
 <body>
@@ -333,12 +333,20 @@
     <div class="modal modal-wide">
       <button class="modal-close" data-close="uploadModal">&times;</button>
       <div class="modal-header-simple">
-        <h2 class="font-kalam">Contribute Resource</h2>
-        <p class="modal-subtext">Share question papers, notes, or lab manuals with your campus batch</p>
+        <h2 id="uploadModalTitle" class="font-kalam">Contribute Resource</h2>
+        <p id="uploadModalSubtitle" class="modal-subtext">Share question papers, notes, or lab manuals with your campus batch</p>
       </div>
 
-      <form id="uploadForm">
-        <div class="form-callout-clean">
+      <form id="uploadForm" novalidate>
+        <div id="adminDirectPublishBanner" class="admin-direct-publish-banner hidden">
+          <div class="admin-direct-badge">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            <strong>Direct Admin Publish</strong>
+          </div>
+          <p>Publishes live immediately and is excluded from the Hall of Fame.</p>
+        </div>
+
+        <div id="contributorFieldsWrap" class="form-callout-clean">
           <label>Your Contributor Name (Publicly Credited) <span class="req">*</span></label>
           <div class="form-row-2">
             <input type="text" id="uploadContributorName" placeholder="e.g. NAME" required />
@@ -388,7 +396,7 @@
           style="display:none" />
 
         <p id="uploadError" class="form-error-msg hidden"></p>
-        <button type="submit" class="btn-modal-action">Publish to Vault 🚀</button>
+        <button id="uploadSubmitBtn" type="submit" class="btn-modal-action">Publish to Vault 🚀</button>
       </form>
     </div>
   </div>
@@ -689,84 +697,120 @@
         <div class="admin-workspace">
           <div class="admin-workspace-topbar">
             <div class="admin-topbar-title-group">
-              <h2 id="adminPortalTitle" class="admin-pro-title">
-                <span id="adminSectionTitle">Executive Overview</span>
-              </h2>
+              <div class="admin-breadcrumb">
+                <span>Admin</span>
+                <span class="admin-crumb-sep">/</span>
+                <span id="adminSectionTitle" class="admin-crumb-current">Overview</span>
+              </div>
               <p id="adminSectionSubtitle" class="admin-pro-subtitle">Real-time moderation queue health, archive analytics, and system telemetry.</p>
             </div>
             <div class="admin-topbar-right">
-              <span class="admin-chip-live">
-                <span class="live-dot-pulse"></span> Live Desk
-              </span>
-              <span class="admin-chip-security">
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-                Protected
+              <span class="admin-chip-live" title="Portal operational">
+                <span class="live-dot-pulse"></span> Operational
               </span>
               <button type="button" id="topbarLogoutBtn" class="btn-topbar-logout" title="Sign Out">
-                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
-                <span>Sign Out</span>
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+                <span>Sign out</span>
               </button>
               <button class="modal-close admin-topbar-close" data-close="moderationModal" aria-label="Close Admin Portal">&times;</button>
             </div>
           </div>
 
-          <!-- KPI Telemetry Overview Strip -->
-          <div class="admin-kpi-grid">
-            <button type="button" class="admin-kpi-card kpi-amber" data-kpi-tab="pending">
-              <div class="kpi-icon-box">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-              </div>
-              <div class="kpi-content">
-                <span class="kpi-label">Pending Review</span>
-                <strong class="kpi-value" id="kpiPendingValue">0</strong>
-                <span class="kpi-sub">Awaiting verification</span>
-              </div>
-            </button>
-
-            <button type="button" class="admin-kpi-card kpi-emerald" data-kpi-tab="library">
-              <div class="kpi-icon-box">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
-              </div>
-              <div class="kpi-content">
-                <span class="kpi-label">Published Vault</span>
-                <strong class="kpi-value" id="kpiApprovedValue">0</strong>
-                <span class="kpi-sub">Live on portal</span>
-              </div>
-            </button>
-
-            <div class="admin-kpi-card kpi-sky">
-              <div class="kpi-icon-box">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-              </div>
-              <div class="kpi-content">
-                <span class="kpi-label">Total Downloads</span>
-                <strong class="kpi-value" id="kpiDownloadsValue">0</strong>
-                <span class="kpi-sub">Student retrievals</span>
-              </div>
-            </div>
-
-            <button type="button" class="admin-kpi-card kpi-rose" data-kpi-tab="requests">
-              <div class="kpi-icon-box">
-                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
-              </div>
-              <div class="kpi-content">
-                <span class="kpi-label">Requests &amp; DMCA</span>
-                <strong class="kpi-value" id="kpiRequestsValue">0</strong>
-                <span class="kpi-sub">Open inquiries</span>
-              </div>
-            </button>
-          </div>
-
           <!-- Scrollable Workspace Body -->
           <div class="admin-workspace-body">
-            <!-- Tab Content 0: Executive Dashboard -->
+            <!-- Tab Content 0: All-in-One Overview Dashboard -->
             <div id="adminDashboardSection" class="admin-panel-section">
+              <!-- Status Alerts & Quick Actions Strip -->
+              <div class="admin-quick-strip">
+                <div id="dashStatusSummary" class="dash-status-summary">
+                  <span class="dash-summary-pill is-ok"><span class="dash-ok-dot"></span> Checking queue &amp; system status...</span>
+                </div>
+                <div class="dash-quick-actions">
+                  <button type="button" class="btn-dash-primary" id="dashQuickPublishBtn">
+                    <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+                    Direct Publish
+                  </button>
+                  <button type="button" class="btn-dash-link" data-kpi-tab="pending">Review Queue</button>
+                  <button type="button" class="btn-dash-link" data-kpi-tab="library">Library</button>
+                  <button type="button" class="btn-dash-link" id="dashSyncNowBtn">Sync All</button>
+                </div>
+              </div>
+
+              <!-- 6-Card Executive KPI Grid -->
+              <div class="admin-kpi-grid admin-kpi-grid-6">
+                <button type="button" class="admin-kpi-card kpi-emerald" data-kpi-tab="library">
+                  <div class="kpi-top-row">
+                    <span class="kpi-label">Published Vault</span>
+                    <span class="kpi-icon-box">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+                    </span>
+                  </div>
+                  <strong class="kpi-value" id="kpiApprovedValue">0</strong>
+                  <span class="kpi-sub" id="kpiSubjectsSub">0 subjects indexed</span>
+                </button>
+
+                <button type="button" class="admin-kpi-card kpi-amber" data-kpi-tab="pending">
+                  <div class="kpi-top-row">
+                    <span class="kpi-label">Pending Review</span>
+                    <span class="kpi-icon-box">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+                    </span>
+                  </div>
+                  <strong class="kpi-value" id="kpiPendingValue">0</strong>
+                  <span class="kpi-sub">Awaiting verification</span>
+                </button>
+
+                <div class="admin-kpi-card kpi-sky">
+                  <div class="kpi-top-row">
+                    <span class="kpi-label">Total Downloads</span>
+                    <span class="kpi-icon-box">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                    </span>
+                  </div>
+                  <strong class="kpi-value" id="kpiDownloadsValue">0</strong>
+                  <span class="kpi-sub" id="kpiAvgDownloadsSub">0 avg / resource</span>
+                </div>
+
+                <div class="admin-kpi-card kpi-violet">
+                  <div class="kpi-top-row">
+                    <span class="kpi-label">Admin / Student</span>
+                    <span class="kpi-icon-box">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+                    </span>
+                  </div>
+                  <strong class="kpi-value" id="kpiSourceSplitValue">0 / 0</strong>
+                  <span class="kpi-sub">Official vs community</span>
+                </div>
+
+                <button type="button" class="admin-kpi-card kpi-rose" data-kpi-tab="requests">
+                  <div class="kpi-top-row">
+                    <span class="kpi-label">Requests &amp; DMCA</span>
+                    <span class="kpi-icon-box">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"/><polyline points="22,6 12,13 2,6"/></svg>
+                    </span>
+                  </div>
+                  <strong class="kpi-value" id="kpiRequestsValue">0</strong>
+                  <span class="kpi-sub" id="kpiDmcaSub">0 DMCA urgent</span>
+                </button>
+
+                <div class="admin-kpi-card kpi-neutral">
+                  <div class="kpi-top-row">
+                    <span class="kpi-label">Active Branches</span>
+                    <span class="kpi-icon-box">
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+                    </span>
+                  </div>
+                  <strong class="kpi-value" id="kpiBranchesValue">0</strong>
+                  <span class="kpi-sub" id="kpiStorageSplitSub">0 cloud &middot; 0 local</span>
+                </div>
+              </div>
+
               <!-- Live Audience & Traffic Telemetry -->
               <div class="admin-traffic-card">
                 <div class="admin-traffic-head">
                   <div>
                     <h4>Live Audience &amp; Traffic Telemetry</h4>
-                    <p>Privacy-friendly visitor counts (zero personal data stored)</p>
+                    <p>Anonymous daily counts &mdash; <span id="trafficMetaSummary">0.0 avg views/visitor</span></p>
                   </div>
                   <span class="admin-traffic-live-pill">
                     <span class="live-dot-pulse"></span>
@@ -794,26 +838,71 @@
                     <div class="traffic-stat-box">
                       <span class="traffic-stat-label">All-Time Views</span>
                       <strong class="traffic-stat-val" id="trafficTotalViews">0</strong>
-                      <span class="traffic-stat-sub">Total portal opens</span>
+                      <span class="traffic-stat-sub" id="trafficPeakSub">Peak: &mdash;</span>
                     </div>
                   </div>
 
                   <div class="admin-traffic-chart-wrap">
-                    <div class="traffic-chart-title">Last 7 Days Visitors</div>
+                    <div class="traffic-chart-head-row">
+                      <div class="traffic-chart-title">Last 7 Days Trend</div>
+                      <div class="traffic-metric-toggle" role="group" aria-label="Chart metric">
+                        <button type="button" class="traffic-toggle-btn active" data-traffic-metric="visitors">Visitors</button>
+                        <button type="button" class="traffic-toggle-btn" data-traffic-metric="views">Views</button>
+                      </div>
+                    </div>
                     <div id="trafficSevenDayChart" class="traffic-chart-bars"></div>
                   </div>
                 </div>
               </div>
 
+              <!-- 3-Column Content Analytics Row -->
+              <div class="admin-analytics-row">
+                <div class="admin-dash-card">
+                  <div class="admin-dash-card-head">
+                    <div>
+                      <h4>By Resource Category</h4>
+                      <p>PYQs, Exams, Notes, Syllabus &amp; Labs</p>
+                    </div>
+                  </div>
+                  <div id="dashCategoryBreakdown" class="admin-dash-bars">
+                    <div class="admin-audit-empty">Loading category distribution...</div>
+                  </div>
+                </div>
+
+                <div class="admin-dash-card">
+                  <div class="admin-dash-card-head">
+                    <div>
+                      <h4>Semester Coverage (1&ndash;10)</h4>
+                      <p>Spot empty or low-content semesters</p>
+                    </div>
+                  </div>
+                  <div id="dashSemesterChart" class="admin-sem-chart">
+                    <div class="admin-audit-empty">Loading semester stats...</div>
+                  </div>
+                </div>
+
+                <div class="admin-dash-card">
+                  <div class="admin-dash-card-head">
+                    <div>
+                      <h4>Coverage by Branch</h4>
+                      <p>All branches with published resources</p>
+                    </div>
+                  </div>
+                  <div id="dashBranchBreakdown" class="admin-dash-bars admin-dash-bars-scroll">
+                    <div class="admin-audit-empty">Calculating branch coverage...</div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 2-Column Operations Row -->
               <div class="admin-dash-grid">
-                <!-- Left Column -->
+                <!-- Left Column: Moderation & Recent Uploads -->
                 <div class="admin-dash-col">
-                  <!-- Pending Queue Snapshot -->
                   <div class="admin-dash-card">
                     <div class="admin-dash-card-head">
                       <div>
                         <h4>Pending Queue Snapshot</h4>
-                        <p>Latest submissions awaiting moderator verification</p>
+                        <p>Verify student submissions directly from overview</p>
                       </div>
                       <button type="button" class="btn-dash-link" data-kpi-tab="pending">Open Queue &rarr;</button>
                     </div>
@@ -822,7 +911,35 @@
                     </div>
                   </div>
 
-                  <!-- Top Downloaded Resources -->
+                  <div class="admin-dash-card">
+                    <div class="admin-dash-card-head">
+                      <div>
+                        <h4>Latest Uploads Activity</h4>
+                        <p>Most recent resources added (Admin &amp; Student)</p>
+                      </div>
+                      <button type="button" class="btn-dash-link" data-kpi-tab="library">All Papers &rarr;</button>
+                    </div>
+                    <div id="dashRecentUploads" class="admin-dash-list">
+                      <div class="admin-audit-empty">Loading recent uploads...</div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Right Column: Requests/DMCA & Top Downloads -->
+                <div class="admin-dash-col">
+                  <div class="admin-dash-card">
+                    <div class="admin-dash-card-head">
+                      <div>
+                        <h4>Requests &amp; DMCA Inbox</h4>
+                        <p>Latest missing paper requests &amp; urgent notices</p>
+                      </div>
+                      <button type="button" class="btn-dash-link" data-kpi-tab="requests">Open Inbox &rarr;</button>
+                    </div>
+                    <div id="dashRecentRequests" class="admin-dash-list">
+                      <div class="admin-audit-empty">Loading latest requests...</div>
+                    </div>
+                  </div>
+
                   <div class="admin-dash-card">
                     <div class="admin-dash-card-head">
                       <div>
@@ -836,37 +953,39 @@
                     </div>
                   </div>
                 </div>
+              </div>
 
-                <!-- Right Column -->
-                <div class="admin-dash-col">
-                  <!-- Branch Distribution -->
-                  <div class="admin-dash-card">
-                    <div class="admin-dash-card-head">
-                      <div>
-                        <h4>Archive Coverage by Branch</h4>
-                        <p>Distribution of published materials across programs</p>
-                      </div>
+              <!-- Bottom Governance & System Row -->
+              <div class="admin-dash-grid admin-dash-grid-bottom">
+                <div class="admin-dash-card">
+                  <div class="admin-dash-card-head">
+                    <div>
+                      <h4>Security &amp; Login Audit</h4>
+                      <p>Latest sign-in attempts &amp; blocked access checks</p>
                     </div>
-                    <div id="dashBranchBreakdown" class="admin-dash-bars">
-                      <div class="admin-audit-empty">Calculating branch coverage...</div>
-                    </div>
+                    <button type="button" class="btn-dash-link" data-kpi-tab="account">Full Log &rarr;</button>
                   </div>
+                  <div id="dashRecentAudit" class="admin-dash-audit-list">
+                    <div class="admin-audit-empty">Loading security events...</div>
+                  </div>
+                </div>
 
-                  <!-- Top Contributors & System Health -->
-                  <div class="admin-dash-card">
-                    <div class="admin-dash-card-head">
-                      <div>
-                        <h4>Top Contributors &amp; System Health</h4>
-                        <p>Active campus contributors and live infrastructure status</p>
-                      </div>
+                <div class="admin-dash-card">
+                  <div class="admin-dash-card-head">
+                    <div>
+                      <h4>Hall of Fame &amp; Infrastructure</h4>
+                      <p>Student leaderboard preview &amp; live stack health</p>
+                    </div>
+                    <div class="admin-dash-head-actions">
+                      <button type="button" id="adminCleanHallBtn" class="btn-dash-danger-link" title="Clear all existing entries from Hall of Fame">Clear Hall of Fame</button>
                       <button type="button" class="btn-dash-link" data-kpi-tab="account">Security &rarr;</button>
                     </div>
-                    <div id="dashTopContributors" class="admin-dash-contrib-strip"></div>
-                    <div id="dashSystemHealth" class="admin-health-grid">
-                      <div class="health-pill"><span class="health-dot"></span> Database: <strong>Checking...</strong></div>
-                      <div class="health-pill"><span class="health-dot"></span> Storage: <strong>Checking...</strong></div>
-                      <div class="health-pill"><span class="health-dot"></span> Auth: <strong>Protected</strong></div>
-                    </div>
+                  </div>
+                  <div id="dashTopContributors" class="admin-dash-contrib-strip"></div>
+                  <div id="dashSystemHealth" class="admin-health-grid">
+                    <div class="health-pill"><span class="health-dot"></span> DB: <strong>Checking...</strong></div>
+                    <div class="health-pill"><span class="health-dot"></span> Storage: <strong>Checking...</strong></div>
+                    <div class="health-pill"><span class="health-dot"></span> Auth: <strong>Protected</strong></div>
                   </div>
                 </div>
               </div>
@@ -1301,7 +1420,7 @@
   </script>
 
   <!-- Main JavaScript -->
-  <script src="{{ url_for('static', filename='script.js') }}?v=39"></script>
+  <script src="{{ url_for('static', filename='script.js') }}?v=42"></script>
 </body>
 
 </html>

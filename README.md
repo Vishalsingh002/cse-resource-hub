@@ -49,7 +49,8 @@ Students often struggle to find organized past semester question papers and reli
 - **Real-Time Search** — Instant filtering by resource title, subject name, subject code, branch, or contributor (`Ctrl + K` or `/` shortcut).
 - **Browser Preview & 1-Click Downloads** — Preview PDFs and images directly or download PDF, DOC/DOCX, PPT/PPTX, and image resources effortlessly.
 - **Open Community Contributions** — Students can share authentic notes and past papers without creating an account and receive public credit.
-- **Campus Hall of Fame** — Public leaderboard celebrating top student contributors across campus departments.
+- **Campus Hall of Fame** — Student-only leaderboard celebrating top campus contributors (official admin direct uploads are automatically excluded).
+- **Admin Moderation & Analytics Console** — Clean dark console with direct admin publishing (bypasses pending queue & Hall of Fame), Hall of Fame cleanup controls, 6-card KPI overview, traffic telemetry (`Visitors` / `Views` 7-day chart), category/semester/branch coverage breakdowns, pending queue review, requests & DMCA inbox, recent activity feed, and login audit view.
 - **Missing Paper Requests & Academic Fair Use** — Dedicated request forms for missing PYQs, study notes, broken link reports, and fair-use takedown requests.
 - **Responsive Dark Interface** — Fluid typography and layouts tailored for laptops, tablets, and phones of all screen sizes.
 
@@ -145,12 +146,15 @@ cse-resource-hub/
    pip install -r requirements.txt
    ```
 
-4. **Start the application**
+4. **Configure environment variables (optional for local SQLite)**
+   - Create a local `.env` file (already gitignored — never commit secrets) if you want to connect Turso, Cloudinary, or Firebase Auth.
+
+5. **Start the application**
    ```bash
    python app.py
    ```
 
-5. **Open in your browser**
+6. **Open in your browser**
    ```text
    http://127.0.0.1:5000
    ```
@@ -163,9 +167,12 @@ cse-resource-hub/
 |---|---|---|
 | `GET` | `/api/papers` | List verified academic resources (supports `branch`, `semester`, `type`, `q`) |
 | `POST` | `/api/upload` | Submit a study resource for review |
-| `GET` | `/api/contributors` | Fetch top contributors for the Campus Hall of Fame |
+| `GET` | `/api/contributors` | Fetch top student contributors for the Campus Hall of Fame (excludes admin uploads) |
 | `GET` | `/api/download/<id>` | Download a verified resource |
 | `POST` | `/api/feedback` | Submit a missing paper request, issue report, or fair-use notice |
+| `POST` | `/api/visit` | Privacy-friendly anonymous visit beacon for aggregate daily analytics |
+
+*(Protected admin console endpoints require an authenticated session and are used internally by `/admin`.)*
 
 ---
 

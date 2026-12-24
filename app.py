@@ -428,8 +428,42 @@ def close_db(_exc):
 # 👉 Nayi Line 1:
 _db_initialized = False
 _traffic_tables_ready = False
+_papers_columns_ready = False
+
+EXCLUDED_CONTRIBUTOR_NAMES = (
+    "",
+    "anonymous",
+    "campus community",
+    "admin",
+    "administrator",
+    "quantum admin",
+    "system",
+    "official",
+)
 
 IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+
+def ensure_papers_columns(db):
+    """Ensure newer papers columns (like uploaded_by_admin) exist on pre-existing DBs."""
+    global _papers_columns_ready
+    if _papers_columns_ready:
+        return
+    try:
+        db.execute("SELECT uploaded_by_admin FROM papers LIMIT 1")
+        _papers_columns_ready = True
+        return
+    except Exception:
+        pass
+    try:
+        db.execute("ALTER TABLE papers ADD COLUMN uploaded_by_admin INTEGER DEFAULT 0")
+    except Exception:
+        pass
+    try:
+        db.commit()
+    except Exception:
+        pass
+    _papers_columns_ready = True
 
 
 def ensure_traffic_tables(db):
@@ -502,6 +536,7 @@ def init_db():
     # Fast-path check: If papers table already exists, ensure auxiliary tables and skip full DDL!
     try:
         db.execute("SELECT 1 FROM papers LIMIT 1")
+        ensure_papers_columns(db)
         ensure_traffic_tables(db)
         _db_initialized = True
         return
@@ -531,7 +566,8 @@ def init_db():
             contributor_name TEXT DEFAULT 'Anonymous',
             contributor_contact TEXT,
             status TEXT DEFAULT 'approved',
-            downloads INTEGER DEFAULT 0
+            downloads INTEGER DEFAULT 0,
+            uploaded_by_admin INTEGER DEFAULT 0
         );
         """,
         """
@@ -568,6 +604,7 @@ def init_db():
         "ALTER TABLE papers ADD COLUMN contributor_contact TEXT",
         "ALTER TABLE papers ADD COLUMN status TEXT DEFAULT 'approved'",
         "ALTER TABLE papers ADD COLUMN downloads INTEGER DEFAULT 0",
+        "ALTER TABLE papers ADD COLUMN uploaded_by_admin INTEGER DEFAULT 0",
         "ALTER TABLE feedback_requests ADD COLUMN attachment TEXT",
     ]
     for m_stmt in migration_statements:
@@ -1053,22 +1090,28 @@ def upload_paper():
             "error": "Turso database credentials missing in Vercel. Please add TURSO_DATABASE_URL and TURSO_AUTH_TOKEN in your Vercel Dashboard Settings -> Environment Variables."
         }), 500
 
-    # Determine moderation status:
-    # Admins get immediate publishing; community submissions go to moderation
+    # Determine moderation status & Hall of Fame eligibility:
+    # Admins publish directly live and are always excluded from Hall of Fame.
     is_admin = bool(session.get("admin_id"))
     status = "approved" if is_admin else "pending"
+    uploaded_by_admin = 1 if is_admin else 0
+    if is_admin:
+        contributor_name = "Admin"
+        contributor_contact = ""
 
     try:
         db = get_db()
+        ensure_papers_columns(db)
         db.execute(
             """INSERT INTO papers (
                 title, subject, code, semester, type, filename, original_name,
-                uploaded_at, branch, contributor_name, contributor_contact, status, downloads
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                uploaded_at, branch, contributor_name, contributor_contact, status, downloads,
+                uploaded_by_admin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)""",
             (
                 title, subject, code, semester, type_, stored_file_ref, safe_name,
                 datetime.now(timezone.utc).isoformat(), branch, contributor_name,
-                contributor_contact, status
+                contributor_contact, status, uploaded_by_admin
             ),
         )
         db.commit()
@@ -1077,31 +1120,79 @@ def upload_paper():
         return jsonify({"error": f"Database save error: {str(db_err)}"}), 500
 
     if status == "approved":
-        msg = "Resource published to the hub immediately!"
+        msg = "Resource published directly as Admin (excluded from Hall of Fame)."
     else:
         msg = f"Thank you, {contributor_name}! Your resource has been submitted for verification. It will appear on the hub once approved by an admin."
 
-    return jsonify({"ok": True, "status": status, "message": msg, "contributor": contributor_name})
+    return jsonify({
+        "ok": True,
+        "status": status,
+        "uploaded_by_admin": bool(uploaded_by_admin),
+        "message": msg,
+        "contributor": contributor_name,
+    })
 
 
 @app.route("/api/contributors")
 def list_contributors():
     db = get_db()
+    ensure_papers_columns(db)
+    placeholders = ",".join("?" for _ in EXCLUDED_CONTRIBUTOR_NAMES)
     try:
         rows = db.execute(
-            """SELECT contributor_name, COUNT(*) as count,
-                      GROUP_CONCAT(DISTINCT branch) as branches
-               FROM papers
-               WHERE status = 'approved' AND contributor_name IS NOT NULL
-                 AND contributor_name != '' AND LOWER(contributor_name) != 'anonymous'
-               GROUP BY contributor_name
-               ORDER BY count DESC
-               LIMIT 12"""
+            f"""SELECT MAX(TRIM(contributor_name)) as contributor_name, COUNT(*) as count,
+                       GROUP_CONCAT(DISTINCT branch) as branches
+                FROM papers
+                WHERE status = 'approved'
+                  AND COALESCE(uploaded_by_admin, 0) = 0
+                  AND contributor_name IS NOT NULL
+                  AND LOWER(TRIM(contributor_name)) NOT IN ({placeholders})
+                GROUP BY LOWER(TRIM(contributor_name))
+                ORDER BY count DESC
+                LIMIT 12""",
+            EXCLUDED_CONTRIBUTOR_NAMES,
         ).fetchall()
         contributors = [dict(r) for r in rows]
     except Exception:
         contributors = []
     return jsonify({"contributors": contributors})
+
+
+@app.route("/api/admin/clean-hall-of-fame", methods=["POST"])
+@admin_required
+def clean_hall_of_fame():
+    """Remove all existing contributor credits from Hall of Fame while keeping papers live."""
+    db = get_db()
+    ensure_papers_columns(db)
+    placeholders = ",".join("?" for _ in EXCLUDED_CONTRIBUTOR_NAMES)
+    try:
+        count_row = db.execute(
+            f"""SELECT COUNT(*) AS cnt FROM papers
+                WHERE COALESCE(uploaded_by_admin, 0) = 0
+                  AND contributor_name IS NOT NULL
+                  AND LOWER(TRIM(contributor_name)) NOT IN ({placeholders})""",
+            EXCLUDED_CONTRIBUTOR_NAMES,
+        ).fetchone()
+        cleaned_count = int(dict(count_row).get("cnt") or 0) if count_row else 0
+
+        db.execute(
+            f"""UPDATE papers
+                SET contributor_name = 'Anonymous',
+                    contributor_contact = NULL,
+                    uploaded_by_admin = 1
+                WHERE COALESCE(uploaded_by_admin, 0) = 0
+                  AND (contributor_name IS NULL OR LOWER(TRIM(contributor_name)) NOT IN ({placeholders}))""",
+            EXCLUDED_CONTRIBUTOR_NAMES,
+        )
+        db.commit()
+        invalidate_papers_cache()
+        return jsonify({
+            "ok": True,
+            "cleaned": cleaned_count,
+            "message": f"Hall of Fame cleaned ({cleaned_count} entries cleared).",
+        })
+    except Exception as exc:
+        return jsonify({"error": f"Failed to clean Hall of Fame: {str(exc)}"}), 500
 
 
 # ---------------------------------------------------------------------------
@@ -1177,27 +1268,51 @@ def record_visit():
 @admin_required
 def admin_overview():
     db = get_db()
+    ensure_papers_columns(db)
     ensure_traffic_tables(db)
     stats = {
         "approved_count": 0,
         "pending_count": 0,
+        "admin_uploads_count": 0,
+        "student_uploads_count": 0,
+        "unique_subjects": 0,
+        "active_branches": 0,
+        "cloudinary_count": 0,
+        "local_count": 0,
         "requests_count": 0,
         "dmca_count": 0,
         "total_downloads": 0,
+        "total_admins": 0,
     }
     try:
         row = db.execute(
             """SELECT
                 SUM(CASE WHEN status = 'approved' THEN 1 ELSE 0 END) AS approved_count,
                 SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN status = 'approved' AND COALESCE(uploaded_by_admin, 0) = 1 THEN 1 ELSE 0 END) AS admin_uploads_count,
+                SUM(CASE WHEN status = 'approved' AND COALESCE(uploaded_by_admin, 0) = 0 THEN 1 ELSE 0 END) AS student_uploads_count,
+                COUNT(DISTINCT CASE WHEN status = 'approved' AND subject IS NOT NULL AND TRIM(subject) != '' THEN LOWER(TRIM(subject)) END) AS unique_subjects,
+                COUNT(DISTINCT CASE WHEN status = 'approved' AND branch IS NOT NULL AND TRIM(branch) != '' THEN UPPER(TRIM(branch)) END) AS active_branches,
+                SUM(CASE WHEN filename LIKE 'http%' THEN 1 ELSE 0 END) AS cloudinary_count,
+                SUM(CASE WHEN filename NOT LIKE 'http%' THEN 1 ELSE 0 END) AS local_count,
                 COALESCE(SUM(CASE WHEN status = 'approved' THEN COALESCE(downloads, 0) ELSE 0 END), 0) AS total_downloads
                FROM papers"""
         ).fetchone()
         if row:
             r_dict = dict(row)
-            stats["approved_count"] = int(r_dict.get("approved_count") or 0)
-            stats["pending_count"] = int(r_dict.get("pending_count") or 0)
-            stats["total_downloads"] = int(r_dict.get("total_downloads") or 0)
+            for k in (
+                "approved_count", "pending_count", "admin_uploads_count",
+                "student_uploads_count", "unique_subjects", "active_branches",
+                "cloudinary_count", "local_count", "total_downloads",
+            ):
+                stats[k] = int(r_dict.get(k) or 0)
+    except Exception:
+        pass
+
+    try:
+        adm_row = db.execute("SELECT COUNT(*) AS cnt FROM admins").fetchone()
+        if adm_row:
+            stats["total_admins"] = int(dict(adm_row).get("cnt") or 0)
     except Exception:
         pass
 
@@ -1215,6 +1330,64 @@ def admin_overview():
     except Exception:
         pass
 
+    type_breakdown = []
+    try:
+        type_rows = db.execute(
+            """SELECT LOWER(TRIM(type)) AS type_key, COUNT(*) AS cnt
+               FROM papers WHERE status = 'approved'
+               GROUP BY LOWER(TRIM(type))
+               ORDER BY cnt DESC"""
+        ).fetchall()
+        for r in type_rows:
+            rd = dict(r)
+            tk = rd.get("type_key") or "pyq"
+            type_breakdown.append({
+                "type": tk,
+                "label": TYPES.get(tk, tk.upper()),
+                "count": int(rd.get("cnt") or 0),
+            })
+    except Exception:
+        pass
+
+    semester_breakdown = []
+    try:
+        sem_rows = db.execute(
+            """SELECT semester, COUNT(*) AS cnt
+               FROM papers WHERE status = 'approved'
+               GROUP BY semester"""
+        ).fetchall()
+        sem_map = {int(dict(r)["semester"]): int(dict(r)["cnt"] or 0) for r in sem_rows if dict(r).get("semester") is not None}
+        for sem_num in SEMESTERS:
+            semester_breakdown.append({"semester": sem_num, "count": sem_map.get(sem_num, 0)})
+    except Exception:
+        pass
+
+    recent_uploads = []
+    try:
+        rec_rows = db.execute(
+            """SELECT id, title, subject, code, branch, semester, type,
+                      contributor_name, COALESCE(uploaded_by_admin, 0) AS uploaded_by_admin,
+                      status, COALESCE(downloads, 0) AS downloads, uploaded_at, filename, original_name
+               FROM papers
+               ORDER BY uploaded_at DESC
+               LIMIT 6"""
+        ).fetchall()
+        recent_uploads = [dict(r) for r in rec_rows]
+    except Exception:
+        pass
+
+    recent_requests = []
+    try:
+        rr_rows = db.execute(
+            """SELECT id, category, name, contact, subject, branch, message, attachment, created_at
+               FROM feedback_requests
+               ORDER BY created_at DESC
+               LIMIT 5"""
+        ).fetchall()
+        recent_requests = [dict(r) for r in rr_rows]
+    except Exception:
+        pass
+
     now_utc = datetime.now(timezone.utc)
     today_ist = now_utc.astimezone(IST_TZ).strftime("%Y-%m-%d")
     active_cutoff = (now_utc - timedelta(minutes=15)).isoformat()
@@ -1224,6 +1397,9 @@ def admin_overview():
         "today_views": 0,
         "total_visitors": 0,
         "total_views": 0,
+        "peak_day": None,
+        "peak_visitors": 0,
+        "avg_views_per_visitor": 0.0,
         "daily_series": [],
     }
     try:
@@ -1241,6 +1417,8 @@ def admin_overview():
             td = dict(tot_row)
             traffic["total_visitors"] = int(td.get("uv") or 0)
             traffic["total_views"] = int(td.get("pv") or 0)
+            if traffic["total_visitors"] > 0:
+                traffic["avg_views_per_visitor"] = round(traffic["total_views"] / traffic["total_visitors"], 1)
 
         days_list = [
             (now_utc.astimezone(IST_TZ) - timedelta(days=offset)).strftime("%Y-%m-%d")
@@ -1260,6 +1438,9 @@ def admin_overview():
             if d == today_ist:
                 traffic["today_visitors"] = v
                 traffic["today_views"] = pv
+            if v > traffic["peak_visitors"]:
+                traffic["peak_visitors"] = v
+                traffic["peak_day"] = d
     except Exception:
         pass
 
@@ -1275,12 +1456,17 @@ def admin_overview():
     system_health = {
         "database": "Turso Cloud" if (TURSO_DB_URL and TURSO_AUTH_TOKEN) else "Local SQLite",
         "storage": "Cloudinary CDN" if (CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY) else "Local Storage",
-        "auth": "Firebase + Session",
+        "auth": "Firebase Admin SDK" if _FIREBASE_HAS_CREDENTIAL else "Firebase Public Certs",
+        "cache_ttl": f"{CACHE_TTL}s",
     }
 
     return jsonify({
         "stats": stats,
         "traffic": traffic,
+        "type_breakdown": type_breakdown,
+        "semester_breakdown": semester_breakdown,
+        "recent_uploads": recent_uploads,
+        "recent_requests": recent_requests,
         "recent_attempts": recent_attempts,
         "system_health": system_health,
     })

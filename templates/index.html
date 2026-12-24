@@ -13,7 +13,7 @@
   <link
     href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@500;600;700;800&family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600;700&display=swap"
     rel="stylesheet">
-  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=43" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}?v=44" />
 </head>
 
 <body>
@@ -974,12 +974,9 @@
                   <div class="admin-dash-card-head">
                     <div>
                       <h4>Hall of Fame &amp; Infrastructure</h4>
-                      <p>Student leaderboard preview &amp; live stack health</p>
+                      <p>Remove individual entries from Hall of Fame &mdash; papers stay live</p>
                     </div>
-                    <div class="admin-dash-head-actions">
-                      <button type="button" id="adminCleanHallBtn" class="btn-dash-danger-link" title="Clear all existing entries from Hall of Fame">Clear Hall of Fame</button>
-                      <button type="button" class="btn-dash-link" data-kpi-tab="account">Security &rarr;</button>
-                    </div>
+                    <button type="button" class="btn-dash-link" data-kpi-tab="account">Security &rarr;</button>
                   </div>
                   <div id="dashTopContributors" class="admin-dash-contrib-strip"></div>
                   <div id="dashSystemHealth" class="admin-health-grid">
@@ -1420,7 +1417,7 @@
   </script>
 
   <!-- Main JavaScript -->
-  <script src="{{ url_for('static', filename='script.js') }}?v=42"></script>
+  <script src="{{ url_for('static', filename='script.js') }}?v=43"></script>
 </body>
 
 </html>

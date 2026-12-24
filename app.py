@@ -1158,41 +1158,49 @@ def list_contributors():
     return jsonify({"contributors": contributors})
 
 
-@app.route("/api/admin/clean-hall-of-fame", methods=["POST"])
+@app.route("/api/admin/hall-of-fame/remove", methods=["POST"])
 @admin_required
-def clean_hall_of_fame():
-    """Remove all existing contributor credits from Hall of Fame while keeping papers live."""
+def remove_from_hall_of_fame():
+    """Remove a single contributor from Hall of Fame while keeping their papers live."""
+    data = request.get_json(silent=True) or {}
+    target_name = (data.get("contributor_name") or "").strip()
+    if not target_name:
+        return jsonify({"error": "Contributor name is required."}), 400
+
     db = get_db()
     ensure_papers_columns(db)
-    placeholders = ",".join("?" for _ in EXCLUDED_CONTRIBUTOR_NAMES)
     try:
         count_row = db.execute(
-            f"""SELECT COUNT(*) AS cnt FROM papers
-                WHERE COALESCE(uploaded_by_admin, 0) = 0
-                  AND contributor_name IS NOT NULL
-                  AND LOWER(TRIM(contributor_name)) NOT IN ({placeholders})""",
-            EXCLUDED_CONTRIBUTOR_NAMES,
+            """SELECT COUNT(*) AS cnt FROM papers
+               WHERE COALESCE(uploaded_by_admin, 0) = 0
+                 AND contributor_name IS NOT NULL
+                 AND LOWER(TRIM(contributor_name)) = LOWER(TRIM(?))""",
+            (target_name,),
         ).fetchone()
         cleaned_count = int(dict(count_row).get("cnt") or 0) if count_row else 0
+        if cleaned_count == 0:
+            return jsonify({"error": f"'{target_name}' was not found in Hall of Fame."}), 404
 
         db.execute(
-            f"""UPDATE papers
-                SET contributor_name = 'Anonymous',
-                    contributor_contact = NULL,
-                    uploaded_by_admin = 1
-                WHERE COALESCE(uploaded_by_admin, 0) = 0
-                  AND (contributor_name IS NULL OR LOWER(TRIM(contributor_name)) NOT IN ({placeholders}))""",
-            EXCLUDED_CONTRIBUTOR_NAMES,
+            """UPDATE papers
+               SET contributor_name = 'Anonymous',
+                   contributor_contact = NULL,
+                   uploaded_by_admin = 1
+               WHERE COALESCE(uploaded_by_admin, 0) = 0
+                 AND contributor_name IS NOT NULL
+                 AND LOWER(TRIM(contributor_name)) = LOWER(TRIM(?))""",
+            (target_name,),
         )
         db.commit()
         invalidate_papers_cache()
         return jsonify({
             "ok": True,
+            "removed_name": target_name,
             "cleaned": cleaned_count,
-            "message": f"Hall of Fame cleaned ({cleaned_count} entries cleared).",
+            "message": f"Removed '{target_name}' from Hall of Fame ({cleaned_count} paper(s) kept live).",
         })
     except Exception as exc:
-        return jsonify({"error": f"Failed to clean Hall of Fame: {str(exc)}"}), 500
+        return jsonify({"error": f"Failed to remove contributor: {str(exc)}"}), 500
 
 
 # ---------------------------------------------------------------------------

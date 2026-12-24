@@ -1974,25 +1974,48 @@ function renderAdminDashboard() {
     }
   }
 
-  // 9. Top Contributors (Hall of Fame Preview) & System Health
+  // 9. Top Contributors (Hall of Fame Manager — remove individually) & System Health
   const contribEl = el("dashTopContributors");
   if (contribEl) {
     const map = new Map();
     state.allPapers.forEach((p) => {
       if (!isHallOfFameEligible(p)) return;
-      const name = (p.contributor_name || "").trim();
-      map.set(name, (map.get(name) || 0) + 1);
+      const rawName = (p.contributor_name || "").trim();
+      const key = rawName.toLowerCase();
+      if (!map.has(key)) map.set(key, { name: rawName, count: 0 });
+      map.get(key).count += 1;
     });
-    const topContribs = Array.from(map.entries()).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    const topContribs = Array.from(map.values()).sort((a, b) => b.count - a.count);
     contribEl.innerHTML = topContribs.length === 0
       ? `<span class="dash-contrib-empty">Hall of Fame is empty — only student uploads appear here.</span>`
-      : topContribs.map(([name, cnt], idx) => `
+      : topContribs.map((item, idx) => `
           <div class="dash-contrib-chip">
             <span class="dash-contrib-rank">${idx < 3 ? ["🥇", "🥈", "🥉"][idx] : `#${idx + 1}`}</span>
-            <span class="dash-contrib-name">${escapeHtml(name)}</span>
-            <span class="dash-contrib-cnt">${cnt}</span>
+            <span class="dash-contrib-name">${escapeHtml(item.name)}</span>
+            <span class="dash-contrib-cnt">${item.count}</span>
+            <button type="button" class="btn-hof-remove" data-hof-remove="${escapeHtml(item.name)}" title="Remove ${escapeHtml(item.name)} from Hall of Fame" aria-label="Remove ${escapeHtml(item.name)} from Hall of Fame">&times;</button>
           </div>
         `).join("");
+
+    contribEl.querySelectorAll("[data-hof-remove]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const name = btn.dataset.hofRemove || "";
+        if (!name) return;
+        if (!confirm(`Remove "${name}" from Hall of Fame? Their papers will stay live.`)) return;
+        btn.disabled = true;
+        try {
+          const res = await api("/api/admin/hall-of-fame/remove", {
+            method: "POST",
+            body: JSON.stringify({ contributor_name: name }),
+          });
+          showToast(res.message || `Removed "${name}" from Hall of Fame.`, "success");
+          await Promise.all([fetchAllPapers(), fetchAdminOverview()]);
+        } catch (err) {
+          showToast("Remove failed: " + err.message, "error");
+          btn.disabled = false;
+        }
+      });
+    });
   }
 
   const healthEl = el("dashSystemHealth");
@@ -2761,25 +2784,6 @@ function bindEvents() {
       renderAdminTraffic();
     });
   });
-
-  const adminCleanHallBtn = el("adminCleanHallBtn");
-  if (adminCleanHallBtn) {
-    adminCleanHallBtn.addEventListener("click", async () => {
-      if (!confirm("Clean all existing entries from Hall of Fame? All papers will stay live, only leaderboard credit will be cleared.")) {
-        return;
-      }
-      adminCleanHallBtn.disabled = true;
-      try {
-        const res = await api("/api/admin/clean-hall-of-fame", { method: "POST" });
-        showToast(res.message || "Hall of Fame cleaned.", "success");
-        await Promise.all([fetchAllPapers(), fetchAdminOverview()]);
-      } catch (err) {
-        showToast("Cleanup failed: " + err.message, "error");
-      } finally {
-        adminCleanHallBtn.disabled = false;
-      }
-    });
-  }
 
   const adminRefreshAllBtn = el("adminRefreshAllBtn");
   if (adminRefreshAllBtn) {

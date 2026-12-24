@@ -3033,6 +3033,35 @@ button.admin-kpi-card:hover {
   color: #34d399;
 }
 
+.btn-hof-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-left: 2px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: transparent;
+  color: var(--adm-dim);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.btn-hof-remove:hover {
+  background: rgba(239, 68, 68, 0.18);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.btn-hof-remove:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
 .dash-contrib-empty {
   font-size: 12.5px;
   color: var(--adm-dim);

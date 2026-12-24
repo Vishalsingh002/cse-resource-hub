@@ -415,6 +415,7 @@ const state = {
   pendingFilterQ: "",
   libraryFilterQ: "",
   libraryFilterType: "all",
+  libraryVisibleLimit: 100,
   requestFilter: "all",
   activeAdminTab: "dashboard",
   filters: {
@@ -1424,7 +1425,20 @@ function openEditModal(id) {
   if (!paper) return;
   el("editPaperId").value = paper.id;
   el("editTitle").value = paper.title;
-  el("editBranch").value = paper.branch || "CSE";
+  const branchSelect = el("editBranch");
+  if (branchSelect) {
+    const rawBranch = (paper.branch || "CSE").trim();
+    const hasExact = Array.from(branchSelect.options).some((opt) => opt.value === rawBranch);
+    if (hasExact) {
+      branchSelect.value = rawBranch;
+    } else {
+      const matchedOpt = Array.from(branchSelect.options).find((opt) =>
+        opt.value.toLowerCase() === rawBranch.toLowerCase() ||
+        matchesBranch(rawBranch, { id: opt.value.toLowerCase(), code: opt.value, name: opt.text })
+      );
+      branchSelect.value = matchedOpt ? matchedOpt.value : branchSelect.options[0]?.value || "";
+    }
+  }
   el("editSemester").value = paper.semester;
   el("editType").value = paper.type;
   el("editSubject").value = paper.subject;
@@ -1470,7 +1484,7 @@ window.openAdminDocPreview = function(paperId, customDoc = null) {
   }
 
   const filename = doc.filename || doc.attachment || "";
-  const previewUrl = filename.startsWith("http") ? filename : `/uploads/${encodeURIComponent(filename)}`;
+  const previewUrl = /^https?:\/\//i.test(filename) ? filename : `/uploads/${encodeURIComponent(filename)}`;
 
   const ext = (doc.original_name || filename).split(".").pop().toLowerCase().split("?")[0];
   const isImage = ["png", "jpg", "jpeg", "webp", "gif", "bmp"].includes(ext);
@@ -2124,7 +2138,7 @@ function renderPendingList() {
   filtered.forEach((p) => {
     const card = document.createElement("div");
     card.className = "pending-card-pro";
-    const previewUrl = p.filename.startsWith("http") ? p.filename : `/uploads/${encodeURIComponent(p.filename)}`;
+    const previewUrl = /^https?:\/\//i.test(p.filename) ? p.filename : `/uploads/${encodeURIComponent(p.filename)}`;
     const dateFormatted = p.uploaded_at ? new Date(p.uploaded_at).toLocaleDateString("en-IN", {
       day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"
     }) : "Recent";
@@ -2304,8 +2318,20 @@ function renderAdminLibrary() {
     );
   });
 
-  if (showingEl) showingEl.textContent = `${filtered.length} of ${state.allPapers.length} items`;
+  const limit = state.libraryVisibleLimit || 100;
+  const visibleRows = filtered.slice(0, limit);
+  if (showingEl) showingEl.textContent = `Showing ${visibleRows.length} of ${filtered.length} (${state.allPapers.length} total)`;
   if (el("adminLibraryCount")) el("adminLibraryCount").textContent = state.allPapers.length;
+
+  const loadMoreWrap = el("adminLibraryLoadMoreWrap");
+  const loadMoreBtn = el("adminLibraryLoadMoreBtn");
+  if (loadMoreWrap) {
+    const remaining = filtered.length - visibleRows.length;
+    loadMoreWrap.classList.toggle("hidden", remaining <= 0);
+    if (loadMoreBtn && remaining > 0) {
+      loadMoreBtn.textContent = `Load More (${remaining} remaining)`;
+    }
+  }
 
   if (filtered.length === 0) {
     listEl.innerHTML = `<div class="admin-audit-empty">No published resources match the current filter.</div>`;
@@ -2313,7 +2339,7 @@ function renderAdminLibrary() {
   }
 
   const fragment = document.createDocumentFragment();
-  filtered.slice(0, 100).forEach((p) => {
+  visibleRows.forEach((p) => {
     const row = document.createElement("div");
     row.className = "admin-library-row";
     const typeLabel = TYPE_SHORT[p.type] || p.type.toUpperCase();
@@ -2836,6 +2862,7 @@ function bindEvents() {
   if (adminLibrarySearch) {
     adminLibrarySearch.addEventListener("input", debounce((e) => {
       state.libraryFilterQ = e.target.value || "";
+      state.libraryVisibleLimit = 100;
       renderAdminLibrary();
     }, 120));
   }
@@ -2844,6 +2871,15 @@ function bindEvents() {
   if (adminLibraryTypeFilter) {
     adminLibraryTypeFilter.addEventListener("change", (e) => {
       state.libraryFilterType = e.target.value || "all";
+      state.libraryVisibleLimit = 100;
+      renderAdminLibrary();
+    });
+  }
+
+  const adminLibraryLoadMoreBtn = el("adminLibraryLoadMoreBtn");
+  if (adminLibraryLoadMoreBtn) {
+    adminLibraryLoadMoreBtn.addEventListener("click", () => {
+      state.libraryVisibleLimit = (state.libraryVisibleLimit || 100) + 100;
       renderAdminLibrary();
     });
   }
@@ -2984,6 +3020,9 @@ function bindEvents() {
             cData.append("timestamp", signData.timestamp);
             cData.append("signature", signData.signature);
             cData.append("folder", signData.folder || "quantum_hub");
+            if (signData.allowed_formats) {
+              cData.append("allowed_formats", signData.allowed_formats);
+            }
 
             const cRes = await fetch(`https://api.cloudinary.com/v1_1/${signData.cloud_name}/auto/upload`, {
               method: "POST",
@@ -3055,11 +3094,11 @@ function bindEvents() {
           data = JSON.parse(text);
         } catch {
           if (res.status === 413 || text.toLowerCase().includes("too large") || text.toLowerCase().includes("entity")) {
-            throw new Error("File Too Large (413): Vercel Serverless Function 4.5MB se badi files direct allow nahi karta. Kripya file compress karein.");
+            throw new Error("File Too Large (413): Serverless requests cannot exceed 4.5MB directly. Please compress the file.");
           } else if (res.status === 504 || text.toLowerCase().includes("exceeded") || text.toLowerCase().includes("timeout")) {
-            throw new Error("Upload Timeout (504): File upload hone me waqt laga. Kripya dobara try karein.");
+            throw new Error("Upload Timeout (504): Upload took too long. Please try again.");
           } else if (!res.ok) {
-            throw new Error(`Server Error (${res.status}): Server ne valid response nahi diya. Vercel dashboard check karein.`);
+            throw new Error(`Server Error (${res.status}): Unexpected response from server. Please check server logs.`);
           } else {
             throw new Error("Invalid response received from server.");
           }
@@ -3395,11 +3434,7 @@ function bindEvents() {
       try {
         const auth = getFirebaseAuth();
         if (auth && auth.currentUser) {
-          try {
-            await auth.currentUser.updatePassword(newPwd);
-          } catch (fbPassErr) {
-            console.warn("Firebase password update note:", fbPassErr);
-          }
+          await auth.currentUser.updatePassword(newPwd);
         }
         await api("/api/change-password", {
           method: "POST",

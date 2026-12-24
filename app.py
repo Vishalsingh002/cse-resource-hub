@@ -1,6 +1,8 @@
 import atexit
 import hashlib
+import hmac
 import os
+import random
 import secrets
 import sqlite3
 import time
@@ -11,7 +13,7 @@ from functools import wraps
 
 from flask import (
     Flask, request, jsonify, session, send_from_directory,
-    render_template, g, redirect, Response
+    render_template, g, redirect
 )
 from werkzeug.security import generate_password_hash, check_password_hash
 from werkzeug.utils import secure_filename
@@ -221,16 +223,17 @@ def verify_firebase_id_token_detailed(id_token):
     try:
         import json
         import urllib.request
-        token_url = f"https://oauth2.googleapis.com/tokeninfo?id_token={id_token}"
+        encoded_token = urllib.parse.quote(id_token, safe="")
+        token_url = f"https://oauth2.googleapis.com/tokeninfo?id_token={encoded_token}"
         req = urllib.request.Request(token_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             if resp.status == 200:
                 data = json.loads(resp.read().decode("utf-8"))
                 email = data.get("email")
                 aud = data.get("aud")
-                if FIREBASE_PROJECT_ID and aud and aud != FIREBASE_PROJECT_ID:
+                if FIREBASE_PROJECT_ID and aud != FIREBASE_PROJECT_ID:
                     return None, "M4:project_mismatch"
-                if data.get("email_verified") in (False, "false", "False") and FIREBASE_REQUIRE_EMAIL_VERIFIED:
+                if not _is_email_allowed_unverified(data):
                     return None, "admin email is not verified"
                 if email:
                     return email.strip().lower(), None
@@ -302,6 +305,30 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 @app.errorhandler(413)
 def request_entity_too_large(error):
     return jsonify({"error": "File size exceeds the 5MB limit. Please compress or choose a smaller file."}), 413
+
+
+@app.before_request
+def enforce_same_origin_for_admin_mutations():
+    """Basic CSRF defense: verify Origin/Referer matches host on mutating admin/session API calls."""
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    if not request.path.startswith("/api/"):
+        return None
+    if not session.get("admin_id") and request.path != "/api/login":
+        return None
+    origin = (request.headers.get("Origin") or "").strip()
+    referer = (request.headers.get("Referer") or "").strip()
+    source = origin or referer
+    if not source:
+        return None
+    try:
+        src_host = urllib.parse.urlparse(source).netloc.lower()
+        req_host = (request.host or "").lower()
+        if src_host and req_host and src_host != req_host:
+            return jsonify({"error": "Cross-site request blocked."}), 403
+    except Exception:
+        return jsonify({"error": "Invalid request origin."}), 403
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -522,7 +549,7 @@ def ensure_traffic_tables(db):
 def _anonymous_visitor_hash():
     ip = client_ip() or "0.0.0.0"
     ua = (request.headers.get("User-Agent") or "")[:160]
-    salt = os.environ.get("SECRET_KEY") or FIREBASE_PROJECT_ID or "quantum-vault-salt"
+    salt = app.config.get("SECRET_KEY") or FIREBASE_PROJECT_ID or "quantum-vault-salt"
     raw = f"{ip}|{ua}|{salt}".encode("utf-8", errors="ignore")
     return hashlib.sha256(raw).hexdigest()[:24]
 
@@ -815,8 +842,9 @@ def login():
         verified_email, verify_err = verify_firebase_id_token_detailed(id_token)
         if not verified_email:
             record_attempt(ip, success=False)
-            detail = f" ({verify_err})" if verify_err else ""
-            return jsonify({"error": f"Firebase authentication verification failed or token expired{detail}."}), 401
+            if verify_err:
+                print(f"[login] Firebase verify failed: {verify_err}")
+            return jsonify({"error": "Firebase authentication failed or token expired. Please try again."}), 401
 
     # 2. Direct Credentials Fallback
     elif email and password:
@@ -824,7 +852,13 @@ def login():
         admin = db.execute("SELECT * FROM admins WHERE LOWER(email) = LOWER(?)", (email,)).fetchone()
         if admin and check_password_hash(admin["password_hash"], password):
             verified_email = admin["email"].strip().lower()
-        elif not admin and ADMIN_EMAIL_DEFAULT and ADMIN_PASSWORD_DEFAULT and email == ADMIN_EMAIL_DEFAULT and password == ADMIN_PASSWORD_DEFAULT:
+        elif (
+            not admin
+            and ADMIN_EMAIL_DEFAULT
+            and ADMIN_PASSWORD_DEFAULT
+            and hmac.compare_digest(email, ADMIN_EMAIL_DEFAULT)
+            and hmac.compare_digest(password, ADMIN_PASSWORD_DEFAULT)
+        ):
             verified_email = ADMIN_EMAIL_DEFAULT
         else:
             record_attempt(ip, success=False)
@@ -994,7 +1028,9 @@ def cloudinary_sign():
     try:
         import cloudinary.utils
         timestamp = int(time.time())
+        allowed_formats = ",".join(sorted(ALLOWED_EXTENSIONS))
         params_to_sign = {
+            "allowed_formats": allowed_formats,
             "folder": "quantum_hub",
             "timestamp": timestamp,
         }
@@ -1006,9 +1042,11 @@ def cloudinary_sign():
             "api_key": CLOUDINARY_API_KEY,
             "cloud_name": CLOUDINARY_CLOUD_NAME,
             "folder": "quantum_hub",
+            "allowed_formats": allowed_formats,
         })
     except Exception as e:
-        return jsonify({"enabled": False, "error": str(e)})
+        print(f"[cloudinary-sign] Error: {e}")
+        return jsonify({"enabled": False, "error": "Cloud upload signature unavailable."})
 
 
 @app.route("/api/upload", methods=["POST"])
@@ -1051,8 +1089,8 @@ def upload_paper():
         if not is_valid_cloudinary_url(file_url):
             return jsonify({"error": "Invalid file URL origin. Direct uploads must use the configured cloud storage."}), 400
         stored_file_ref = file_url
-        safe_name = secure_filename(original_name) if original_name else f"{title[:40]}.pdf"
-        if safe_name and not allowed_file(safe_name):
+        safe_name = secure_filename(original_name) if original_name else f"{secure_filename(title)[:40] or 'document'}.pdf"
+        if not safe_name or not allowed_file(safe_name):
             return jsonify({"error": "Unsupported file type. Allowed: PDF, Word, PPT, Images."}), 400
     else:
         # 2. Server-side file upload fallback
@@ -1074,7 +1112,8 @@ def upload_paper():
                 )
                 stored_file_ref = upload_result.get("secure_url")
             except Exception as e:
-                return jsonify({"error": f"Cloudinary upload failed: {str(e)}"}), 500
+                print(f"[upload] Cloudinary upload failed: {e}")
+                return jsonify({"error": "Cloud storage upload failed. Please try again."}), 500
         else:
             if os.environ.get("VERCEL"):
                 return jsonify({
@@ -1117,7 +1156,8 @@ def upload_paper():
         db.commit()
         invalidate_papers_cache()
     except Exception as db_err:
-        return jsonify({"error": f"Database save error: {str(db_err)}"}), 500
+        print(f"[upload] Database save error: {db_err}")
+        return jsonify({"error": "Could not save resource metadata. Please try again."}), 500
 
     if status == "approved":
         msg = "Resource published directly as Admin (excluded from Hall of Fame)."
@@ -1200,22 +1240,58 @@ def remove_from_hall_of_fame():
             "message": f"Removed '{target_name}' from Hall of Fame ({cleaned_count} paper(s) kept live).",
         })
     except Exception as exc:
-        return jsonify({"error": f"Failed to remove contributor: {str(exc)}"}), 500
+        print(f"[hall-of-fame] Remove failed: {exc}")
+        return jsonify({"error": "Failed to remove contributor."}), 500
 
 
 # ---------------------------------------------------------------------------
 # Admin Moderation API
 # ---------------------------------------------------------------------------
 
+def _extract_cloudinary_public_id(url):
+    """Extract (public_id, resource_type) from a Cloudinary delivery URL."""
+    if not is_valid_cloudinary_url(url):
+        return None, None
+    try:
+        parsed = urllib.parse.urlparse(url)
+        parts = parsed.path.strip("/").split("/")
+        # Expected: <cloud>/<resource_type>/upload/[v12345/]<folder>/<name.ext>
+        if len(parts) < 5 or parts[2] != "upload":
+            return None, None
+        resource_type = parts[1]
+        rest = parts[3:]
+        if rest and rest[0].startswith("fl_"):
+            rest = rest[1:]
+        if rest and rest[0].startswith("v") and rest[0][1:].isdigit():
+            rest = rest[1:]
+        if not rest:
+            return None, None
+        joined = "/".join(rest)
+        public_id = joined.rsplit(".", 1)[0] if resource_type != "raw" and "." in joined else joined
+        return public_id, resource_type
+    except Exception:
+        return None, None
+
+
 def _remove_local_file(filename):
-    """Remove a locally stored upload if it is not an external URL."""
-    if filename and not filename.startswith("http"):
-        file_path = os.path.join(UPLOAD_DIR, filename)
-        if os.path.exists(file_path):
-            try:
-                os.remove(file_path)
-            except Exception:
-                pass
+    """Remove a locally stored file or its corresponding Cloudinary asset."""
+    if not filename:
+        return
+    if filename.startswith(("http://", "https://")):
+        if CLOUDINARY_CLOUD_NAME and CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET:
+            pub_id, res_type = _extract_cloudinary_public_id(filename)
+            if pub_id:
+                try:
+                    cloudinary.uploader.destroy(pub_id, resource_type=res_type or "image")
+                except Exception as exc:
+                    print(f"[storage] Cloudinary destroy notice: {exc}")
+        return
+    file_path = os.path.join(UPLOAD_DIR, filename)
+    if os.path.exists(file_path):
+        try:
+            os.remove(file_path)
+        except Exception:
+            pass
 
 
 @app.route("/api/visit", methods=["POST"])
@@ -1233,38 +1309,34 @@ def record_visit():
     v_hash = _anonymous_visitor_hash()
 
     try:
-        existing = db.execute(
+        cur = db.execute(
+            """INSERT INTO site_visitors (visitor_hash, visit_day, last_seen, hits)
+               VALUES (?, ?, ?, 1)
+               ON CONFLICT(visitor_hash, visit_day) DO UPDATE SET
+                   last_seen = excluded.last_seen,
+                   hits = COALESCE(site_visitors.hits, 0) + 1""",
+            (v_hash, today_ist, now_iso),
+        )
+        # Fallback check for Turso wrapper without changes/rowcount: read hits == 1
+        h_row = db.execute(
             "SELECT hits FROM site_visitors WHERE visitor_hash = ? AND visit_day = ?",
             (v_hash, today_ist),
         ).fetchone()
-        is_new_today = existing is None
+        is_new_today = bool(h_row and int(dict(h_row).get("hits") or 0) == 1)
 
-        if is_new_today:
-            db.execute(
-                "INSERT INTO site_visitors (visitor_hash, visit_day, last_seen, hits) VALUES (?, ?, ?, 1)",
-                (v_hash, today_ist, now_iso),
-            )
-        else:
-            db.execute(
-                "UPDATE site_visitors SET last_seen = ?, hits = COALESCE(hits, 0) + 1 WHERE visitor_hash = ? AND visit_day = ?",
-                (now_iso, v_hash, today_ist),
-            )
+        db.execute(
+            """INSERT INTO daily_traffic (day, page_views, unique_visitors)
+               VALUES (?, 1, ?)
+               ON CONFLICT(day) DO UPDATE SET
+                   page_views = COALESCE(daily_traffic.page_views, 0) + 1,
+                   unique_visitors = COALESCE(daily_traffic.unique_visitors, 0) + ?""",
+            (today_ist, 1 if is_new_today else 0, 1 if is_new_today else 0),
+        )
 
-        day_row = db.execute("SELECT day FROM daily_traffic WHERE day = ?", (today_ist,)).fetchone()
-        if day_row is None:
-            db.execute(
-                "INSERT INTO daily_traffic (day, page_views, unique_visitors) VALUES (?, 1, ?)",
-                (today_ist, 1 if is_new_today else 0),
-            )
-        else:
-            db.execute(
-                "UPDATE daily_traffic SET page_views = COALESCE(page_views, 0) + 1, unique_visitors = COALESCE(unique_visitors, 0) + ? WHERE day = ?",
-                (1 if is_new_today else 0, today_ist),
-            )
-
-        # Keep site_visitors compact (retain 30 days for active/unique lookups)
-        cutoff_day = (now_utc.astimezone(IST_TZ) - timedelta(days=30)).strftime("%Y-%m-%d")
-        db.execute("DELETE FROM site_visitors WHERE visit_day < ?", (cutoff_day,))
+        # Periodically prune old visitor hashes (~2% of requests) to minimize DB round-trips
+        if random.random() < 0.02:
+            cutoff_day = (now_utc.astimezone(IST_TZ) - timedelta(days=30)).strftime("%Y-%m-%d")
+            db.execute("DELETE FROM site_visitors WHERE visit_day < ?", (cutoff_day,))
         db.commit()
     except Exception:
         pass
@@ -1667,6 +1739,9 @@ def list_feedback():
 @admin_required
 def delete_feedback(item_id):
     db = get_db()
+    row = db.execute("SELECT attachment FROM feedback_requests WHERE id = ?", (item_id,)).fetchone()
+    if row and dict(row).get("attachment"):
+        _remove_local_file(dict(row)["attachment"])
     db.execute("DELETE FROM feedback_requests WHERE id = ?", (item_id,))
     db.commit()
     return jsonify({"ok": True})
@@ -1696,7 +1771,9 @@ def download_paper(paper_id):
 
     file_url = paper_dict["filename"]
 
-    if file_url.startswith("http://") or file_url.startswith("https://"):
+    if file_url.startswith(("http://", "https://")):
+        if not is_valid_cloudinary_url(file_url):
+            return jsonify({"error": "Invalid external download origin."}), 400
         if "/upload/" in file_url and "fl_attachment" not in file_url:
             file_url = file_url.replace("/upload/", "/upload/fl_attachment/")
         return redirect(file_url)
@@ -1707,7 +1784,7 @@ def download_paper(paper_id):
 
 @app.route("/uploads/<path:filename>")
 def get_upload(filename):
-    # Prevent open redirect and block unapproved/private request files for non-admins
+    # Prevent open redirect and block unapproved/unindexed/private request files for non-admins
     if "://" in filename or filename.startswith("//"):
         return jsonify({"error": "Invalid file path."}), 400
 
@@ -1717,8 +1794,8 @@ def get_upload(filename):
             return jsonify({"error": "Unauthorized"}), 403
         db = get_db()
         row = db.execute("SELECT status FROM papers WHERE filename = ?", (filename,)).fetchone()
-        if row and dict(row).get("status") != "approved":
-            return jsonify({"error": "Resource is pending verification."}), 403
+        if not row or dict(row).get("status") != "approved":
+            return jsonify({"error": "Resource unavailable."}), 403
 
     return send_from_directory(UPLOAD_DIR, filename, as_attachment=False)
 

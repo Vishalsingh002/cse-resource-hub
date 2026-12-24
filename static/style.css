@@ -2611,6 +2611,14 @@ button.admin-kpi-card:hover {
   gap: 6px;
 }
 
+.admin-library-load-more {
+  display: flex;
+  justify-content: center;
+  padding: 12px 16px;
+  border-top: 1px solid var(--adm-border-subtle);
+  background: rgba(255, 255, 255, 0.015);
+}
+
 /* Live Audience & Traffic Telemetry Card */
 .admin-traffic-card {
   background: var(--adm-surface);

@@ -405,6 +405,7 @@ const state = {
   adminOverview: null,
   trafficStats: null,
   trafficMetric: "visitors",
+  highlightSemGaps: true,
   typeBreakdown: [],
   semesterBreakdown: [],
   recentUploads: [],
@@ -1713,6 +1714,9 @@ function renderAdminTraffic() {
     btn.classList.toggle("active", btn.dataset.trafficMetric === metric);
   });
 
+  const viewsToggle = el("glassToggleViews");
+  if (viewsToggle) viewsToggle.checked = metric === "views";
+
   const chartEl = el("trafficSevenDayChart");
   if (!chartEl) return;
   const series = Array.isArray(t.daily_series) ? t.daily_series : [];
@@ -1746,8 +1750,90 @@ function formatShortTime(iso) {
   return d.toLocaleDateString("en-IN", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
 }
 
+function renderGlassBranchRings() {
+  const wrap = el("glassBranchRings");
+  if (!wrap) return;
+
+  const counts = new Map();
+  state.allPapers.forEach((p) => {
+    const key = (p.branch || "CSE").trim().toUpperCase();
+    counts.set(key, (counts.get(key) || 0) + 1);
+  });
+  const total = state.allPapers.length || 1;
+  const topBranches = Array.from(counts.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5);
+
+  const radius = 34;
+  const circumference = 2 * Math.PI * radius;
+
+  const ringCardsHtml = topBranches.map(([branch, cnt]) => {
+    const pct = Math.min(100, Math.max(1, Math.round((cnt / total) * 100)));
+    const dashOffset = circumference - (pct / 100) * circumference;
+    const shortLabel = branch.length > 14 ? branch.slice(0, 14) + "…" : branch;
+    return `
+      <div class="glass-ring-card" data-ring-branch="${escapeHtml(branch)}">
+        <div class="glass-ring-top">
+          <span class="glass-ring-tag">${escapeHtml(branch.split(" ")[0])}</span>
+          <span class="glass-ring-count">${cnt} files</span>
+        </div>
+        <div class="glass-ring-svg-wrap">
+          <svg class="glass-ring-svg" width="84" height="84" viewBox="0 0 84 84">
+            <circle class="glass-ring-track" cx="42" cy="42" r="${radius}" />
+            <circle class="glass-ring-arc" cx="42" cy="42" r="${radius}"
+              style="stroke-dasharray:${circumference.toFixed(2)}; stroke-dashoffset:${dashOffset.toFixed(2)};" />
+          </svg>
+          <span class="glass-ring-pct">${pct}%</span>
+        </div>
+        <div class="glass-ring-title">${escapeHtml(shortLabel)}</div>
+        <div class="glass-ring-sub">${cnt} of ${total} papers</div>
+      </div>
+    `;
+  }).join("");
+
+  const addCardHtml = `
+    <button type="button" class="glass-ring-card glass-ring-add-card" id="glassRingPublishBtn" title="Direct Publish new resource">
+      <span class="glass-ring-plus">+</span>
+      <span class="glass-ring-add-label">Publish New</span>
+      <span class="glass-ring-sub">Direct Admin Upload</span>
+    </button>
+  `;
+
+  wrap.innerHTML = ringCardsHtml + addCardHtml;
+
+  wrap.querySelectorAll("[data-ring-branch]").forEach((card) => {
+    card.addEventListener("click", () => {
+      const b = card.dataset.ringBranch || "";
+      state.libraryFilterQ = b;
+      state.libraryVisibleLimit = 100;
+      if (el("adminLibrarySearch")) el("adminLibrarySearch").value = b;
+      switchAdminTab("library");
+    });
+  });
+
+  const pubBtn = el("glassRingPublishBtn");
+  if (pubBtn) {
+    pubBtn.addEventListener("click", () => {
+      closeModal("moderationModal");
+      window.openUploadModal();
+    });
+  }
+}
+
 function renderAdminDashboard() {
   renderAdminTraffic();
+  renderGlassBranchRings();
+
+  // Hero Vault Progress Bar (active branches coverage ratio)
+  const progBar = el("glassVaultProgressBar");
+  if (progBar) {
+    const activeCount = state.adminOverview
+      ? (state.adminOverview.active_branches || 0)
+      : new Set(state.allPapers.map((p) => (p.branch || "").toUpperCase()).filter(Boolean)).size;
+    const totalPrograms = Math.max(DEPARTMENTS.reduce((sum, d) => sum + d.branches.length, 0), 1);
+    const pct = state.allPapers.length === 0 ? 0 : Math.min(100, Math.max(8, Math.round((activeCount / totalPrograms) * 100)));
+    progBar.style.width = `${pct}%`;
+  }
 
   // 1. Resource Category Breakdown
   const catEl = el("dashCategoryBreakdown");
@@ -1798,10 +1884,12 @@ function renderAdminDashboard() {
       sems = Array.from({ length: 10 }, (_, i) => ({ semester: i + 1, count: sm.get(i + 1) || 0 }));
     }
     const maxSem = Math.max(...sems.map((x) => x.count), 1);
+    const showGaps = Boolean(state.highlightSemGaps);
     semEl.innerHTML = sems.map((s) => {
       const pct = s.count > 0 ? Math.max(10, Math.round((s.count / maxSem) * 100)) : 3;
+      const gapCls = (s.count === 0 && showGaps) ? " is-empty is-gap-alert" : (s.count === 0 ? " is-empty" : "");
       return `
-        <div class="sem-bar-col${s.count === 0 ? " is-empty" : ""}" title="Semester ${s.semester}: ${s.count} resources">
+        <div class="sem-bar-col${gapCls}" title="Semester ${s.semester}: ${s.count} resources">
           <span class="sem-bar-val">${s.count}</span>
           <div class="sem-bar-track">
             <div class="sem-bar-fill${s.count > 0 ? " has-items" : ""}" style="height:${pct}%"></div>
@@ -2810,6 +2898,22 @@ function bindEvents() {
       renderAdminTraffic();
     });
   });
+
+  const glassToggleViews = el("glassToggleViews");
+  if (glassToggleViews) {
+    glassToggleViews.addEventListener("change", () => {
+      state.trafficMetric = glassToggleViews.checked ? "views" : "visitors";
+      renderAdminTraffic();
+    });
+  }
+
+  const glassToggleSemGaps = el("glassToggleSemGaps");
+  if (glassToggleSemGaps) {
+    glassToggleSemGaps.addEventListener("change", () => {
+      state.highlightSemGaps = glassToggleSemGaps.checked;
+      renderAdminDashboard();
+    });
+  }
 
   const adminRefreshAllBtn = el("adminRefreshAllBtn");
   if (adminRefreshAllBtn) {

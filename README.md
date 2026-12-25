@@ -93,6 +93,7 @@ flowchart LR
 | **Backend** | [Python](https://www.python.org/), [Flask](https://flask.palletsprojects.com/), [Werkzeug](https://werkzeug.palletsprojects.com/), [Gunicorn](https://gunicorn.org/) |
 | **Frontend** | HTML5, CSS3, Vanilla JavaScript |
 | **Database** | [SQLite](https://www.sqlite.org/) / [Turso](https://turso.tech/) |
+| **Authentication** | [Firebase Auth](https://firebase.google.com/docs/auth) (Admin Console) |
 | **Media CDN** | [Cloudinary](https://cloudinary.com/) |
 | **Typography** | [Plus Jakarta Sans](https://fonts.google.com/specimen/Plus+Jakarta+Sans), [Inter](https://fonts.google.com/specimen/Inter), [JetBrains Mono](https://fonts.google.com/specimen/JetBrains+Mono) |
 | **Deployment** | [Vercel](https://vercel.com/) |
